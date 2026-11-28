@@ -140,6 +140,126 @@ fn room_vector(root: &str, channel: &str, content: &str, nonce: u8, forged: bool
           "previous_transaction":{"schema_version":1,"network":"testnet-10","transaction_id":previous_id,"rpc_transaction":previous_rpc}}}})
 }
 
+fn actual_pruned_room() -> serde_json::Value {
+    // Accepted TN10 broadcast, including the actual canonical signature and
+    // spent-output metadata. No mnemonic, private key or parent body included.
+    serde_json::from_str(include_str!("pruned_room.json")).unwrap()
+}
+
+#[test]
+fn pure_room_pruned_parent_uses_real_signature_for_author_only() {
+    use crate::rooms::{Verdict, sender_if_complete};
+    let mut value = actual_pruned_room();
+    let id = hex::decode(value["transaction"]["transaction_id"].as_str().unwrap()).unwrap();
+    assert!(value["receipt"].get("input0").is_none());
+    for (network, prefix) in [("testnet-10", "kaspatest:"), ("mainnet", "kaspa:")] {
+        value["receipt"]["network"] = network.into();
+        let expected =
+            format!("{prefix}qqsr00khp0y084c626txzmz0rfwd7s3eafwxu9m55z6g5wntguu5xnphpkeqe");
+        // Network prefixes have different checksums: compare the decoded key's
+        // address produced by the existing SDK rather than changing a prefix.
+        let verdict = sender_if_complete(network, &id, &value["body"], &value["receipt"]).unwrap();
+        let Some(Verdict::Verified(author)) = verdict else {
+            panic!("actual author not verified");
+        };
+        assert!(author.starts_with(prefix));
+        if network == "testnet-10" {
+            assert_eq!(author, expected);
+        }
+    }
+}
+
+#[test]
+fn pure_room_pruned_author_never_trusts_changed_signature_or_metadata() {
+    use crate::rooms::{Verdict, sender_if_complete};
+    use serde_json::{Value, json};
+    let original = actual_pruned_room();
+    let id = hex::decode(original["transaction"]["transaction_id"].as_str().unwrap()).unwrap();
+    let unauthorized = |value: &Value| {
+        assert!(!matches!(
+            sender_if_complete("testnet-10", &id, &value["body"], &value["receipt"]),
+            Ok(Some(Verdict::Verified(_)))
+        ));
+    };
+    for field in [
+        "signature_script",
+        "previous_outpoint_script",
+        "previous_outpoint_amount",
+        "sig_op_count",
+    ] {
+        let mut value = original.clone();
+        value["body"]["inputs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(
+            sender_if_complete("testnet-10", &id, &value["body"], &value["receipt"])
+                .unwrap()
+                .is_none()
+        );
+    }
+    for proof in [Value::Null, json!({}), json!({"previous_transaction": {}})] {
+        let mut value = original.clone();
+        value["receipt"]["input0"] = proof;
+        assert!(sender_if_complete("testnet-10", &id, &value["body"], &value["receipt"]).is_err());
+    }
+    // The child ID excludes signatureScript. Matching claimed IDs cannot
+    // authorize either an archive-only substitution or changed canonical bytes.
+    for change_canonical in [false, true] {
+        let mut value = original.clone();
+        let mut sig = hex::decode(
+            value["receipt"]["rpc_transaction"]["inputs"][0]["signatureScript"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        sig[1] ^= 1;
+        let signature = hex::encode(sig);
+        value["receipt"]["rpc_transaction"]["inputs"][0]["signatureScript"] = json!(signature);
+        assert_eq!(
+            crate::transaction_evidence::fixture_transaction_id(
+                &value["receipt"]["rpc_transaction"]
+            )
+            .unwrap(),
+            hex::encode(&id)
+        );
+        if change_canonical {
+            value["body"]["inputs"][0]["signature_script"] = json!(format!("\\x{signature}"));
+        }
+        unauthorized(&value);
+    }
+    for field in ["previous_outpoint_amount", "sig_op_count", "covenant_id"] {
+        let mut value = original.clone();
+        value["body"]["inputs"][0][field] = if field == "previous_outpoint_amount" {
+            json!(790334050828u64)
+        } else {
+            json!(9)
+        };
+        unauthorized(&value);
+    }
+    let mut value = original.clone();
+    value["body"]["inputs"][0]["previous_outpoint_script"] =
+        json!(format!("\\x20{}ac", "09".repeat(32)));
+    unauthorized(&value);
+    let mut value = original.clone();
+    value["body"]["inputs"][0]["previous_outpoint_script"] = json!("\\x51");
+    unauthorized(&value);
+    for signature in ["00".to_string(), format!("41{}02", "00".repeat(64))] {
+        let mut value = original.clone();
+        value["body"]["inputs"][0]["signature_script"] = json!(format!("\\x{signature}"));
+        value["receipt"]["rpc_transaction"]["inputs"][0]["signatureScript"] = json!(signature);
+        unauthorized(&value);
+    }
+    for field in ["payload", "transaction_id"] {
+        let mut value = original.clone();
+        value["body"][field] = json!(format!("\\x{}", "00".repeat(32)));
+        unauthorized(&value);
+    }
+    let mut value = original;
+    value["body"]["inputs"][0]["previous_outpoint_index"] = json!(0);
+    unauthorized(&value);
+}
+
 #[tokio::test]
 async fn pure_rooms_keep_original_wire_content_and_normalize_only_channel() {
     use crate::rooms::{RoomEnvelope, Verdict, judge};
@@ -3574,7 +3694,60 @@ mod shared_consumer {
         sqlx::query("INSERT INTO kachat_broadcasts(transaction_id,block_time,channel,sender_address,content) VALUES($1,1,'en','foreign','retained')").bind(vec![123u8;32]).execute(&pool).await.unwrap();
         assert!(SharedSocial::bind(pool.clone(),"testnet-10",SOURCE).await.is_err());
         assert_eq!(count(&pool,"kachat_broadcasts").await,1);
-        assert_eq!(count(&pool,"social_shared.decoder_epochs").await,2,"failed bind does not install room epoch");
+        assert_eq!(count(&pool,"social_shared.decoder_epochs").await,3,"failed bind does not install room epoch");
+    }
+
+    async fn live_room_capture(pool: &sqlx::PgPool) {
+        sqlx::raw_sql(include_str!("notification_capture.sql")).execute(pool).await.unwrap();
+        sqlx::raw_sql(include_str!("channel_notification_capture.sql")).execute(pool).await.unwrap();
+        // These signed fixtures predate activation; explicitly admit this
+        // isolated contract epoch, never a runtime history/backfill source.
+        sqlx::query("UPDATE social_notifications.public_channel_activation SET since_ms=0").execute(pool).await.unwrap();
+        sqlx::query("UPDATE social_shared.decoder_epochs SET since_ms=0 WHERE kind='kchat:1:room-notifications'").execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_live_room_capture_requires_verified_proof_and_stays_once_after_reorg() {
+        let pool=setup().await;
+        let consumer=SharedSocial::bind(pool.clone(),"testnet-10",SOURCE).await.unwrap();
+        live_room_capture(&pool).await;
+        let value=room_vector("kchat","kaspa","live:public",111,false);
+        let tx=capture_vector(&pool,&value,1,true,true,false).await;
+        consume(&consumer).await;
+        assert_eq!(count(&pool,"social_notifications.public_rooms").await,0);
+        let id=hex::decode(&tx.transaction_id).unwrap();
+        sqlx::query("INSERT INTO protocol_indexer.evidence VALUES($1,$2::jsonb)").bind(&id).bind(value["receipt"].to_string()).execute(&pool).await.unwrap();
+        ready_all(&pool).await;consume(&consumer).await;
+        assert_eq!(count(&pool,"social_shared.current_broadcasts").await,1);
+        assert_eq!(count(&pool,"social_notifications.public_rooms").await,1);
+        capture_vector(&pool,&value,2,false,false,false).await;consume(&consumer).await;
+        assert_eq!(count(&pool,"social_shared.current_broadcasts").await,0);
+        capture_vector(&pool,&value,3,true,true,true).await;consume(&consumer).await;
+        assert_eq!(count(&pool,"social_shared.current_broadcasts").await,1);
+        assert_eq!(count(&pool,"social_notifications.public_rooms").await,1);
+        let epoch:i64=sqlx::query_scalar("SELECT since_ms FROM social_shared.decoder_epochs WHERE kind='kchat:1:room-notifications'").fetch_one(&pool).await.unwrap();
+        SharedSocial::bind(pool.clone(),"testnet-10",SOURCE).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT since_ms FROM social_shared.decoder_epochs WHERE kind='kchat:1:room-notifications'").fetch_one(&pool).await.unwrap(),epoch);
+    }
+
+    #[tokio::test]
+    async fn postgres_room_capture_keeps_replay_forged_other_room_quiet_and_fences_bad_capture() {
+        let pool=setup().await;
+        let consumer=SharedSocial::bind(pool.clone(),"testnet-10",SOURCE).await.unwrap();
+        live_room_capture(&pool).await;
+        for (nonce,channel,notify,forged) in [(112,"kaspa",false,false),(113,"other",true,false),(114,"kasanova",true,true)] {
+            let value=room_vector("kchat",channel,"quiet",nonce,forged);
+            capture_vector(&pool,&value,1,true,notify,true).await;consume(&consumer).await;
+        }
+        assert_eq!(count(&pool,"social_notifications.public_rooms").await,0);
+        sqlx::raw_sql("CREATE OR REPLACE FUNCTION social_notifications.capture_public_room() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").execute(&pool).await.unwrap();
+        let value=room_vector("kchat","kasanova","capture guard",115,false);
+        let tx=capture_vector(&pool,&value,1,true,true,true).await;
+        assert!(consumer.run_one().await.is_err());
+        let id=hex::decode(tx.transaction_id).unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM kachat_broadcasts WHERE transaction_id=$1").bind(&id).fetch_one(&pool).await.unwrap(),0);
+        assert_eq!(count(&pool,"social_notifications.public_rooms").await,0);
+        assert_eq!(count(&pool,"protocol_indexer.consumer_jobs").await,1);
     }
 
     async fn retained_root_vectors(pool: &sqlx::PgPool) -> (Vec<Transaction>,serde_json::Value) {

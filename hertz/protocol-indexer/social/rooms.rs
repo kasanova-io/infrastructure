@@ -7,8 +7,14 @@ use crate::{
     transaction_evidence::{CheckedTransaction, unsigned},
 };
 use anyhow::{Context, Result, ensure};
-use kaspa_consensus_core::network::{NetworkId, NetworkType};
-use kaspa_txscript::extract_script_pub_key_address;
+use kaspa_consensus_core::{
+    hashing::sighash::SigHashReusedValuesUnsync,
+    network::{NetworkId, NetworkType},
+    tx::{PopulatedTransaction, ScriptPublicKey, UtxoEntry},
+};
+use kaspa_txscript::{
+    EngineCtx, EngineFlags, TxScriptEngine, caches::Cache, extract_script_pub_key_address,
+};
 use kaspa_wallet_core::prelude::AddressPrefix;
 use serde_json::Value;
 use sqlx::{Postgres, Row};
@@ -198,12 +204,87 @@ pub(crate) fn sender_if_complete(
         // Ordinary archive admission stores the current transaction first.
         // Request funding enrichment only after checking that current proof;
         // malformed current/input bindings must retain fingerprinted rejection.
-        checked_current_input(network, id, body, receipt)?;
-        return Ok(None);
+        return signed_author_if_complete(network, id, body, receipt);
     }
     // A present but malformed/rejected funding proof still requires a fresh
     // receipt, including explicit null; never downgrade it to missing evidence.
     sender(network, id, body, receipt).map(Some)
+}
+
+fn signed_author_if_complete(
+    network: &str,
+    id: &[u8],
+    body: &Value,
+    receipt: &Value,
+) -> Result<Option<Verdict>> {
+    let (current, source) = checked_current_input(network, id, body, receipt)?;
+    let tx = current.transaction();
+    // An independently verified author signature can outlive the funding
+    // transaction's archive retention. Keep other transaction/script shapes on
+    // the existing full-parent path. This is public-room author authorization,
+    // never a replacement parent receipt or payment/UTXO ownership proof.
+    if tx.version != 0 || tx.inputs.len() != 1 || !source["covenant_id"].is_null() {
+        return Ok(None);
+    }
+    let input = &tx.inputs[0];
+    if source["signature_script"].is_null()
+        || source["previous_outpoint_script"].is_null()
+        || source["previous_outpoint_amount"].is_null()
+        || source["sig_op_count"].is_null()
+    {
+        return Ok(None);
+    }
+    ensure!(
+        canonical_bytes(&source["signature_script"])? == input.signature_script,
+        "public room author signature differs from canonical input"
+    );
+    let script = canonical_bytes(&source["previous_outpoint_script"])?;
+    if script.len() != 34
+        || script[0] != 0x20
+        || script[33] != 0xac
+        || input.signature_script.len() != 66
+        || input.signature_script[0] != 0x41
+        || input.signature_script[65] != 0x01
+        || unsigned(&source["sig_op_count"])? != 1
+        || input.compute_commit.sig_op_count() != Some(1)
+    {
+        return Ok(None);
+    }
+    let amount = unsigned(&source["previous_outpoint_amount"])?;
+    ensure!(amount > 0, "public room author amount must be positive");
+    // Version zero is an explicit standard P2PK signing template. Simply does
+    // not retain the original prevout's script version. Executing this template
+    // proves the key holder authorized the exact current payload, outpoint,
+    // amount and outputs; it makes no claim about that historical version.
+    let template = ScriptPublicKey::from_vec(0, script);
+    let populated = PopulatedTransaction::new(
+        tx,
+        vec![UtxoEntry::new(amount, template.clone(), 0, false, None)],
+    );
+    let cache = Cache::new(0);
+    let reused = SigHashReusedValuesUnsync::new();
+    let ctx = EngineCtx::new(&cache).with_reused(&reused);
+    TxScriptEngine::from_transaction_input(
+        &populated,
+        input,
+        0,
+        &populated.entries[0],
+        ctx,
+        EngineFlags::default(),
+    )
+    .execute()
+    .context("invalid public room author signature")?;
+    let prefix = match NetworkId::from_str(network)?.network_type() {
+        NetworkType::Mainnet => AddressPrefix::Mainnet,
+        NetworkType::Testnet => AddressPrefix::Testnet,
+        _ => anyhow::bail!("unsupported configured room network"),
+    };
+    let author = extract_script_pub_key_address(&template, prefix)?.to_string();
+    let output = tx.outputs.first().context("room output0 missing")?;
+    let recipient = extract_script_pub_key_address(&output.script_public_key, prefix)
+        .ok()
+        .map(|value| value.to_string());
+    Ok(Some(judge(Some(&author), recipient.as_deref())))
 }
 
 pub(crate) async fn reconcile(
@@ -256,6 +337,25 @@ pub(crate) async fn reconcile(
             .await?;
         return Ok(TipReconcile::Applied);
     };
+    // The installer holds the same table lease before replacing this capture.
+    // No network I/O runs here; checked sender proof and canonical acceptance
+    // above remain prerequisites for every room insertion.
+    sqlx::query("LOCK TABLE public.kachat_broadcasts IN ROW EXCLUSIVE MODE")
+        .execute(&mut **tx).await?;
+    let capture_hash:Option<String>=sqlx::query_scalar("SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') FROM pg_proc WHERE oid=to_regprocedure('social_notifications.capture_public_room()')")
+        .fetch_optional(&mut **tx).await?;
+    if let Some(hash)=&capture_hash {
+        ensure!(hash==include_str!("channel_notification_capture.sha256").trim(),
+            "Public room notification capture must preserve live-only admission");
+    }
+    let capture_ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public.kachat_broadcasts'::regclass AND tgname='kasanova_notification_room' AND NOT tgisinternal AND tgenabled='O' AND tgfoid=to_regprocedure('social_notifications.capture_public_room()'))")
+        .fetch_one(&mut **tx).await?;
+    let notify:bool=if capture_ready {
+        sqlx::query_scalar("SELECT NOT a.notification_consumed AND a.original_time >= (SELECT since_ms FROM social_shared.decoder_epochs WHERE kind='kchat:1:room-notifications') AND EXISTS(SELECT 1 FROM protocol_indexer.events e WHERE e.transaction_id=a.transaction_id AND e.revision<=$2 AND e.notify_allowed) FROM social_shared.actions a WHERE a.transaction_id=$1 AND a.revision=$2")
+            .bind(id).bind(revision).fetch_one(&mut **tx).await?
+    } else {false};
+    sqlx::query("SELECT set_config('kasanova.social_notify_allowed',$1,true)")
+        .bind(if notify {"true"} else {"false"}).execute(&mut **tx).await?;
     let action=sqlx::query("SELECT original_time,snapshot::text AS snapshot FROM social_shared.actions WHERE transaction_id=$1").bind(id).fetch_one(&mut **tx).await?;
     let inserted=sqlx::query("INSERT INTO kachat_broadcasts(transaction_id,block_time,channel,sender_address,content) VALUES($1,$2,$3,$4,$5) ON CONFLICT(transaction_id) DO NOTHING")
         .bind(id).bind(action.get::<i64,_>("original_time")).bind(&room.channel).bind(&sender).bind(&room.content).execute(&mut **tx).await?.rows_affected();
