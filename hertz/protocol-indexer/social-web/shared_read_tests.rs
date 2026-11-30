@@ -39,7 +39,7 @@ fn schema() -> String {
             include_str!("shared_unquote_order.sql"),
         )
 }
-async fn setup() -> PostgresDbManager {
+pub(crate) async fn setup() -> PostgresDbManager {
     let dsn =
         std::env::var("SOCIAL_SHARED_WEB_TEST_DATABASE_URL").expect("explicit disposable DSN");
     let pool = PgPoolOptions::new()
@@ -113,7 +113,7 @@ async fn action(pool: &PgPool, n: u8, table: &str, subject: String, operation: &
     sqlx::query("INSERT INTO social_shared.actions(transaction_id,revision,subject,native_table,source_payload,original_time,status,state_action,snapshot) VALUES($1,1,$2,$3,encode(convert_to('k:1:fixture','UTF8'),'hex'),$4,'verified',$5,'{\"k_mentions\":[]}'::jsonb)")
         .bind(id(n)).bind(subject).bind(table).bind(time).bind(operation).execute(pool).await.unwrap();
 }
-async fn post(pool: &PgPool, n: u8, time: i64) {
+pub(crate) async fn post(pool: &PgPool, n: u8, time: i64) {
     action(
         pool,
         n,
@@ -142,7 +142,14 @@ async fn mention(pool: &PgPool, n: u8, kind: &str, to: Vec<u8>, original: bool) 
             .bind(id(n)).bind(format!("\\x{}",hex::encode(to))).execute(pool).await.unwrap();
     }
 }
-async fn extension(pool: &PgPool, n: u8, target: u8, kind: &str, time: i64, message: &str) {
+pub(crate) async fn extension(
+    pool: &PgPool,
+    n: u8,
+    target: u8,
+    kind: &str,
+    time: i64,
+    message: &str,
+) {
     action(
         pool,
         n,
@@ -155,7 +162,7 @@ async fn extension(pool: &PgPool, n: u8, target: u8, kind: &str, time: i64, mess
     sqlx::query("INSERT INTO social_shared.extensions(transaction_id,revision,original_time,kind,sender,signature,target,message,mentions,shape_valid,target_signature,target_author,target_kind,target_time) VALUES($1,1,$2,$3,$4,$5,$6,$7,'[]',true,$8,$4,'post',1000)")
         .bind(id(n)).bind(time).bind(kind).bind(author()).bind(sig(n)).bind(id(target)).bind(message).bind(sig(target)).execute(pool).await.unwrap();
 }
-async fn show(pool: &PgPool, target: u8, time: Option<i64>, body: &str) {
+pub(crate) async fn show(pool: &PgPool, target: u8, time: Option<i64>, body: &str) {
     sqlx::query("UPDATE public.k_contents SET edited_at=$2,base64_encoded_message=$3 WHERE transaction_id=$1").bind(id(target)).bind(time).bind(body).execute(pool).await.unwrap();
 }
 async fn feed(db: &PostgresDbManager) -> Vec<crate::models::KPostRecord> {
@@ -1249,6 +1256,15 @@ async fn postgres_shared_reads_page_work_stays_bounded_with_unrelated_history() 
         .bind("%WITH all_posts AS (%").fetch_all(&db.pool).await.unwrap();
     assert_eq!(dao.len(), 1, "measure the real feed query exactly once");
     let dao_buffers: i64 = dao[0].get("buffers");
+    let discussion = sqlx::query("SELECT calls,rows,shared_blks_hit+shared_blks_read AS buffers FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND query LIKE $1")
+        .bind("%WITH RECURSIVE descendants(root, id)%").fetch_all(&db.pool).await.unwrap();
+    assert_eq!(discussion.len(), 1, "one discussion summary per page");
+    assert_eq!(discussion[0].get::<i64, _>("calls"), 1);
+    assert_eq!(discussion[0].get::<i64, _>("rows"), 20);
+    assert!(
+        discussion[0].get::<i64, _>("buffers") < 10000,
+        "discussion summaries must not scan unrelated history"
+    );
     assert_eq!(dao[0].get::<i64, _>("calls"), 1);
     assert_eq!(
         dao[0].get::<i64, _>("rows"),
@@ -2408,4 +2424,258 @@ async fn postgres_shared_reads_duplicate_link_requires_existing_reader_select_de
         .execute(&db.pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_shared_reads_recursive_totals_and_one_current_vote_per_author() {
+    let db = setup().await;
+    for n in 1..=6 {
+        post(&db.pool, n, 1000 + n as i64).await;
+    }
+    for (child, parent, kind) in [
+        (2, 1, "reply"),
+        (3, 2, "reply"),
+        (4, 3, "reply"),
+        (5, 1, "reply"),
+        (6, 1, "quote"),
+    ] {
+        sqlx::query("UPDATE public.k_contents SET content_type=$2, referenced_content_id=$3 WHERE transaction_id=$1")
+            .bind(id(child)).bind(kind).bind(id(parent)).execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "UPDATE social_shared.content_keys SET kind=$2, reference=$3 WHERE transaction_id=$1",
+        )
+        .bind(id(child))
+        .bind(kind)
+        .bind(id(parent))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    for (n, voter, value, time) in [
+        (10, viewer(), "upvote", 2000),
+        (11, viewer(), "upvote", 2100),
+        (12, viewer(), "downvote", 2200),
+        (13, author(), "upvote", 2000),
+    ] {
+        action(
+            &db.pool,
+            n,
+            "k_votes",
+            format!("k_votes:{}", hex::encode(sig(n))),
+            "signed",
+            time,
+        )
+        .await;
+        sqlx::query("INSERT INTO public.k_votes(transaction_id,block_time,sender_pubkey,sender_signature,post_id,vote) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(id(n)).bind(time).bind(voter).bind(sig(n)).bind(id(1)).bind(value).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO social_shared.ordinary_vote_targets VALUES($1,$2)")
+            .bind(id(n))
+            .bind(id(1))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let root = feed(&db)
+        .await
+        .into_iter()
+        .find(|p| p.transaction_id == hex::encode(id(1)))
+        .unwrap();
+    assert_eq!(root.replies_count, Some(4));
+    for (n, expected) in [(1, 4), (2, 2), (3, 1), (4, 0), (5, 0)] {
+        let (record, _) = db
+            .get_content_by_id(&hex::encode(id(n)), &hex::encode(viewer()))
+            .await
+            .unwrap()
+            .unwrap();
+        let actual = match record {
+            crate::models::ContentRecord::Post(p) => p.replies_count,
+            crate::models::ContentRecord::Reply(p) => p.replies_count,
+            _ => panic!("expected content"),
+        };
+        assert_eq!(actual, Some(expected), "descendants for {n}");
+    }
+    let replies = db
+        .get_replies_by_post_id(&hex::encode(id(1)), &hex::encode(viewer()), options(20))
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        replies.len(),
+        2,
+        "the reply page still contains direct children"
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .find(|p| p.transaction_id == hex::encode(id(2)))
+            .unwrap()
+            .replies_count,
+        Some(2)
+    );
+    assert_eq!(
+        (root.up_votes_count, root.down_votes_count),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (root.is_upvoted, root.is_downvoted),
+        (Some(false), Some(true))
+    );
+    // A pending removal must not count itself or its inaccessible branch.
+    sqlx::query("INSERT INTO protocol_indexer.pending VALUES($1,true,NULL)")
+        .bind(id(3))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let root = feed(&db)
+        .await
+        .into_iter()
+        .find(|p| p.transaction_id == hex::encode(id(1)))
+        .unwrap();
+    assert_eq!(root.replies_count, Some(2));
+    // Reorg of the current opposite vote restores exactly one earlier vote.
+    sqlx::query("INSERT INTO protocol_indexer.pending VALUES($1,true,NULL)")
+        .bind(id(12))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let root = feed(&db)
+        .await
+        .into_iter()
+        .find(|p| p.transaction_id == hex::encode(id(1)))
+        .unwrap();
+    assert_eq!(
+        (root.up_votes_count, root.down_votes_count),
+        (Some(2), Some(0))
+    );
+    assert_eq!(
+        (root.is_upvoted, root.is_downvoted),
+        (Some(true), Some(false))
+    );
+    // Legacy read behavior remains compatible.
+    let legacy_root = feed(&k_contract(&db))
+        .await
+        .into_iter()
+        .find(|p| p.transaction_id == hex::encode(id(1)))
+        .unwrap();
+    assert_eq!(legacy_root.replies_count, Some(2));
+}
+
+#[tokio::test]
+async fn postgres_vote_withdrawal_exact_proof_and_current_source_fences() {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let db = setup().await;
+    post(&db.pool, 1, 1000).await;
+    extension(&db.pool, 20, 1, "unvote", 3000, "").await;
+    let proof = db.vote_withdrawal_details(&id(20)).await.unwrap().unwrap();
+    assert_eq!(proof.id, hex::encode(id(20)));
+    assert_eq!(proof.parent_post_id, hex::encode(id(1)));
+    assert_eq!(proof.user_public_key, hex::encode(author()));
+    assert_eq!(
+        (proof.vote_type.as_str(), proof.protocol.as_str()),
+        ("unvote", "kchat")
+    );
+    assert!(db.vote_withdrawal_details(&id(21)).await.unwrap().is_none());
+    let pool = db.pool.clone();
+    let server = crate::web_server::WebServer::new(
+        Arc::new(db),
+        crate::config::ServerConfig {
+            bind_address: "127.0.0.1:0".into(),
+            request_timeout: 10,
+            rate_limit: 1000,
+        },
+    )
+    .await;
+    let app = server.create_router();
+    async fn request(app: &axum::Router, uri: String) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 100000).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    let uri = format!("/get-vote-withdrawal-details?id={}", hex::encode(id(20)));
+    let (status, body) = request(&app, uri.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"vote":{"id":hex::encode(id(20)),"parentPostId":hex::encode(id(1)),"userPublicKey":hex::encode(author()),"voteType":"unvote","protocol":"kchat"}})
+    );
+    assert_eq!(
+        request(&app, "/get-vote-withdrawal-details?id=bad".into())
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query("INSERT INTO protocol_indexer.pending VALUES($1,true,NULL)")
+        .bind(id(20))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(request(&app, uri.clone()).await.0, StatusCode::NOT_FOUND);
+    sqlx::query("DELETE FROM protocol_indexer.pending")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE social_shared.extensions SET revision=99 WHERE transaction_id=$1")
+        .bind(id(20))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(request(&app, uri.clone()).await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE social_shared.extensions SET revision=1 WHERE transaction_id=$1")
+        .bind(id(20))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE social_shared.config SET source_id='foreign'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(request(&app, uri).await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn postgres_vote_withdrawal_is_not_attached_to_legacy_contract() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let db = setup().await;
+    let legacy = k_contract(&db);
+    assert!(
+        legacy
+            .vote_withdrawal_details(&id(20))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let server = crate::web_server::WebServer::new(
+        Arc::new(legacy),
+        crate::config::ServerConfig {
+            bind_address: "127.0.0.1:0".into(),
+            request_timeout: 10,
+            rate_limit: 1000,
+        },
+    )
+    .await;
+    let app = server.create_router();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/get-vote-withdrawal-details?id=bad")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

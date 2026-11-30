@@ -1,7 +1,7 @@
 //! Verified native tip metadata on the existing source-bound read transaction.
 use crate::{
     database_postgres_impl::PostgresDbManager,
-    database_trait::{DatabaseError, DatabaseResult},
+    database_trait::{DatabaseError, DatabaseInterface, DatabaseResult},
     models::{ApiError, ContentRecord, KPostRecord, KReplyRecord},
     shared_reads::ReadSession,
     web_server::{AppState, check_rate_limit},
@@ -18,6 +18,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 pub(crate) trait TipCount {
     fn tip_content_id(&self) -> Option<&str>;
     fn set_tip_count(&mut self, count: u64);
+    fn set_discussion_counts(&mut self, _replies: u64, _up: u64, _down: u64, _mine: Option<&str>) {}
     fn set_protocol(&mut self, protocol: String);
     fn set_edited_at(&mut self, _edited_at: Option<u64>) {}
     fn set_legacy_k_compatible(&mut self, _compatible: bool) {}
@@ -29,6 +30,14 @@ pub(crate) trait TipCount {
     fn set_poll(&mut self, _poll: Option<crate::models::PollData>) {}
 }
 impl TipCount for KPostRecord {
+    fn set_discussion_counts(&mut self, replies: u64, up: u64, down: u64, mine: Option<&str>) {
+        self.replies_count = Some(replies);
+        self.up_votes_count = Some(up);
+        self.down_votes_count = Some(down);
+        self.is_upvoted = Some(mine == Some("upvote"));
+        self.is_downvoted = Some(mine == Some("downvote"));
+    }
+
     fn set_edited_at(&mut self, edited_at: Option<u64>) {
         self.edited_at = edited_at;
     }
@@ -67,6 +76,14 @@ impl TipCount for KPostRecord {
     }
 }
 impl TipCount for KReplyRecord {
+    fn set_discussion_counts(&mut self, replies: u64, up: u64, down: u64, mine: Option<&str>) {
+        self.replies_count = Some(replies);
+        self.up_votes_count = Some(up);
+        self.down_votes_count = Some(down);
+        self.is_upvoted = Some(mine == Some("upvote"));
+        self.is_downvoted = Some(mine == Some("downvote"));
+    }
+
     fn set_edited_at(&mut self, edited_at: Option<u64>) {
         self.edited_at = edited_at;
     }
@@ -97,6 +114,13 @@ impl TipCount for crate::models::KVoteRecord {
     }
 }
 impl TipCount for ContentRecord {
+    fn set_discussion_counts(&mut self, replies: u64, up: u64, down: u64, mine: Option<&str>) {
+        match self {
+            Self::Post(p) => p.set_discussion_counts(replies, up, down, mine),
+            Self::Reply(p) => p.set_discussion_counts(replies, up, down, mine),
+            Self::Vote(_) => {}
+        }
+    }
     fn set_edited_at(&mut self, edited_at: Option<u64>) {
         match self {
             Self::Post(p) => p.set_edited_at(edited_at),
@@ -155,6 +179,9 @@ impl TipCount for ContentRecord {
     }
 }
 impl TipCount for crate::models::NotificationContentRecord {
+    fn set_discussion_counts(&mut self, replies: u64, up: u64, down: u64, mine: Option<&str>) {
+        self.content.set_discussion_counts(replies, up, down, mine);
+    }
     fn set_edited_at(&mut self, edited_at: Option<u64>) {
         self.content.set_edited_at(edited_at);
     }
@@ -229,6 +256,24 @@ fn action_protocol(
 }
 
 impl PostgresDbManager {
+    pub(crate) async fn vote_withdrawal_details(
+        &self,
+        id: &[u8],
+    ) -> DatabaseResult<Option<VoteWithdrawal>> {
+        if !self.shared_protocols_enabled() {
+            return Ok(None);
+        }
+        let mut read = self.read_session().await?;
+        let row = sqlx::query("SELECT transaction_id,post_id,sender FROM social_shared.current_vote_withdrawals WHERE transaction_id=$1")
+            .bind(id).fetch_optional(&mut *read).await.map_err(lookup_error)?;
+        Ok(row.map(|row| VoteWithdrawal {
+            id: hex::encode(row.get::<Vec<u8>, _>("transaction_id")),
+            parent_post_id: hex::encode(row.get::<Vec<u8>, _>("post_id")),
+            user_public_key: hex::encode(row.get::<Vec<u8>, _>("sender")),
+            vote_type: "unvote".into(),
+            protocol: "kchat".into(),
+        }))
+    }
     // One bounded page query, on the same repeatable-read snapshot as its posts.
     // Legacy readers omit the field, rather than advertising an unverified zero.
     pub(crate) async fn enrich_tip_counts<T: TipCount>(
@@ -252,6 +297,45 @@ impl PostgresDbManager {
         if ids.is_empty() {
             return Ok(());
         }
+        // Page-scoped descendants and a single current vote per author/target,
+        // on the same source-bound snapshot as the original feed/detail read.
+        // UNION guards cycles and duplicate paths; quotes are not replies.
+        let discussion = if self.shared_protocols_enabled() {
+            let requester = hex::decode(requester_pubkey)
+                .map_err(|_| DatabaseError::InvalidInput("Invalid requester public key".into()))?;
+            sqlx::query(r#"
+                WITH RECURSIVE descendants(root, id) AS (
+                    SELECT id, id FROM unnest($1::bytea[]) AS seeds(id)
+                    UNION
+                    SELECT d.root, child.transaction_id FROM descendants d
+                    JOIN LATERAL (
+                        SELECT c.transaction_id FROM social_shared_api.k_contents c
+                        WHERE c.content_type='reply' AND c.referenced_content_id=d.id OFFSET 0
+                    ) child ON true
+                ), latest_votes AS (
+                    SELECT DISTINCT ON (v.post_id,v.sender_pubkey)
+                        v.post_id,v.sender_pubkey,v.vote
+                    FROM social_shared_api.k_votes v WHERE v.post_id=ANY($1)
+                    ORDER BY v.post_id,v.sender_pubkey,v.block_time DESC,v.transaction_id DESC
+                )
+                SELECT seeds.id,
+                    (SELECT count(*) FROM descendants d WHERE d.root=seeds.id AND d.id<>seeds.id) AS replies,
+                    (SELECT count(*) FROM latest_votes v WHERE v.post_id=seeds.id AND v.vote='upvote') AS up,
+                    (SELECT count(*) FROM latest_votes v WHERE v.post_id=seeds.id AND v.vote='downvote') AS down,
+                    (SELECT v.vote FROM latest_votes v WHERE v.post_id=seeds.id AND v.sender_pubkey=$2) AS mine
+                FROM unnest($1::bytea[]) AS seeds(id)
+            "#).bind(&ids).bind(requester).fetch_all(&mut **read).await.map_err(lookup_error)?
+                .into_iter().map(|row| {
+                    (row.get::<Vec<u8>, _>("id"), (
+                        row.get::<i64, _>("replies") as u64,
+                        row.get::<i64, _>("up") as u64,
+                        row.get::<i64, _>("down") as u64,
+                        row.get::<Option<String>, _>("mine"),
+                    ))
+                }).collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
         // Preserve the actual namespace of the visible representative. Markers
         // and author identities cannot establish a post's transaction root.
         let rows = sqlx::query("SELECT a.transaction_id,a.source_payload,a.provenance,proof.root AS retained_root,CASE WHEN a.provenance='retained_native' AND proof.root IS NULL THEN social_shared_legacy_api.is_k_member(a.transaction_id) ELSE false END AS legacy_k_member,post.content_type,post.edited_at,poll.options AS poll_options,poll.closes_at AS poll_closes_at,(SELECT COUNT(*)::bigint FROM social_shared.current_tips t WHERE t.content_transaction_id=a.transaction_id) AS tips_count FROM social_shared_api.current_actions a LEFT JOIN LATERAL (SELECT proof.root FROM social_shared.current_retained_wire_roots proof WHERE proof.transaction_id=a.transaction_id OFFSET 0) proof ON true LEFT JOIN social_shared_api.k_contents post USING(transaction_id) LEFT JOIN social_shared_api.current_polls poll ON poll.post_id=a.transaction_id WHERE a.transaction_id=ANY($1)")
@@ -344,7 +428,11 @@ impl PostgresDbManager {
                     .ok_or_else(|| DatabaseError::QueryError("Missing Social protocol".into()))?;
                 let count = *count;
                 let protocol = protocol.clone();
+                let discussion_counts = discussion.get(&content_id(id)?).cloned();
                 item.set_tip_count(count);
+                if let Some((replies, up, down, mine)) = discussion_counts {
+                    item.set_discussion_counts(replies, up, down, mine.as_deref());
+                }
                 if self
                     .shared
                     .as_ref()
@@ -416,6 +504,42 @@ pub(crate) struct TipDetailsResponse {
 #[derive(Deserialize)]
 pub(crate) struct TipQuery {
     pub id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VoteWithdrawal {
+    pub id: String,
+    pub parent_post_id: String,
+    pub user_public_key: String,
+    pub vote_type: String,
+    pub protocol: String,
+}
+
+pub(crate) async fn handle_vote_withdrawal(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TipQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    check_rate_limit(&state, addr).await?;
+    let failure = |status, code: &str| {
+        (
+            status,
+            Json(ApiError {
+                error: "Vote withdrawal is not available".into(),
+                code: code.into(),
+            }),
+        )
+    };
+    let id =
+        content_id(&query.id).map_err(|_| failure(StatusCode::BAD_REQUEST, "INVALID_VOTE_ID"))?;
+    let vote = state
+        .db
+        .get_vote_withdrawal(&id)
+        .await
+        .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "READ_UNAVAILABLE"))?
+        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "NOT_FOUND"))?;
+    Ok(Json(serde_json::json!({"vote":vote})))
 }
 
 pub(crate) async fn handle_tip_details(
