@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 from urllib.parse import unquote, urlsplit
 
-from protocol_indexer.source import SIMPLY_IMAGE_REF, SIMPLY_REVISION, SIMPLY_JOURNAL_IMAGE_REF, SIMPLY_JOURNAL_PATCH_SHA256, source_capabilities
+from protocol_indexer.source import SIMPLY_IMAGE_REF, SIMPLY_REVISION, SIMPLY_JOURNAL_IMAGE_REF, SIMPLY_JOURNAL_PATCH_SHA256, SIMPLY_MEMORY_IMAGE_REF, SIMPLY_MEMORY_PATCH_SHA256, source_capabilities
 
 
 def docker(*args):
@@ -42,6 +42,31 @@ def write_binding(output, binding):
         os.fchmod(stream.fileno(), 0o444)
         os.fsync(stream.fileno())
     temporary.replace(output)
+
+
+
+def validate_source_variant(image_ref, lock, labels, environment, configured_environment):
+    """Validate immutable opt-in provenance before writing any source binding."""
+    capabilities = source_capabilities(image_ref)
+    if capabilities:
+        memory_variant = image_ref == SIMPLY_MEMORY_IMAGE_REF
+        variant = lock.get('simply_memory' if memory_variant else 'simply_journal', {})
+        if (variant.get('image') != image_ref
+            or variant.get('upstream_revision') != SIMPLY_REVISION
+            or variant.get('patch_sha256') != SIMPLY_JOURNAL_PATCH_SHA256
+            or labels.get('io.kasanova.simply-journal-patch') != SIMPLY_JOURNAL_PATCH_SHA256
+            or labels.get('io.kasanova.simply-upstream-revision') != SIMPLY_REVISION
+            or environment.get('KASANOVA_ACCEPTED_CHAIN_JOURNAL') != 'true'
+            or configured_environment.get('KASANOVA_ACCEPTED_CHAIN_JOURNAL') != 'true'):
+            raise ValueError('archive source hook image/label/activation mismatch')
+        if memory_variant and (
+            variant.get('memory_patch_sha256') != SIMPLY_MEMORY_PATCH_SHA256
+            or labels.get('io.kasanova.simply-memory-patch') != SIMPLY_MEMORY_PATCH_SHA256
+        ):
+            raise ValueError('memory source hook provenance mismatch')
+    elif environment.get('KASANOVA_ACCEPTED_CHAIN_JOURNAL', 'false') != 'false':
+        raise ValueError('baseline source cannot advertise archive hooks')
+    return capabilities
 
 
 def main():
@@ -77,18 +102,9 @@ def main():
     if indexer["Image"] != expected_image:
         raise ValueError("running collector image does not match source lock")
     environment = dict(item.split('=', 1) for item in indexer['Config'].get('Env', []))
-    if capabilities:
-        variant = json.loads(Path('SOURCE.lock').read_text()).get('simply_journal', {})
-        labels = image['Config'].get('Labels') or {}
-        if (variant.get('image') != SIMPLY_JOURNAL_IMAGE_REF
-            or variant.get('patch_sha256') != SIMPLY_JOURNAL_PATCH_SHA256
-            or labels.get('io.kasanova.simply-journal-patch') != SIMPLY_JOURNAL_PATCH_SHA256
-            or labels.get('io.kasanova.simply-upstream-revision') != SIMPLY_REVISION
-            or environment.get('KASANOVA_ACCEPTED_CHAIN_JOURNAL') != 'true'
-            or config['services']['indexer'].get('environment', {}).get('KASANOVA_ACCEPTED_CHAIN_JOURNAL') != 'true'):
-            raise ValueError('archive source hook image/label/activation mismatch')
-    elif environment.get('KASANOVA_ACCEPTED_CHAIN_JOURNAL', 'false') != 'false':
-        raise ValueError('baseline source cannot advertise archive hooks')
+    validate_source_variant(image_ref, json.loads(Path('SOURCE.lock').read_text()),
+                            image['Config'].get('Labels') or {}, environment,
+                            config['services']['indexer'].get('environment', {}))
     command = indexer["Config"]["Cmd"]
     if command != config["services"]["indexer"]["command"]:
         raise ValueError("running collector command does not match committed compose")

@@ -1,4 +1,4 @@
-# Build the pinned upstream scanner with one opt-in owned SQL handoff hook.
+# Build and test the pinned scanner with the owned journal and allocation bounds.
 ARG RUST_IMAGE
 ARG RUNTIME_IMAGE
 FROM ${RUST_IMAGE} AS build
@@ -11,6 +11,8 @@ WORKDIR /src
 RUN tar -xzf /tmp/upstream.tar.gz --strip-components=1
 COPY simply-journal.patch /tmp/simply-journal.patch
 RUN patch -p1 < /tmp/simply-journal.patch
+COPY simply-memory.patch /tmp/simply-memory.patch
+RUN patch -p1 < /tmp/simply-memory.patch
 ENV CARGO_BUILD_JOBS=3 RUSTFLAGS="-C target-feature=-crt-static -C link-args=-s"
 ENV VERGEN_GIT_SHA=${UPSTREAM_REVISION} VERGEN_GIT_DESCRIBE=v2.3.0-shared-journal
 RUN cargo test --locked --release --workspace
@@ -22,6 +24,9 @@ COPY --from=build /src/target/release/simply-kaspa-indexer /usr/local/bin/
 USER 13337:13337
 ARG UPSTREAM_REVISION=7b01229d8960f8f53f909ee0e69fb628053ac8ae
 ARG JOURNAL_PATCH_SHA256
-LABEL io.kasanova.simply-upstream-revision=${UPSTREAM_REVISION} io.kasanova.simply-journal-patch=${JOURNAL_PATCH_SHA256}
+ARG MEMORY_PATCH_SHA256
+LABEL io.kasanova.simply-upstream-revision=${UPSTREAM_REVISION} \
+      io.kasanova.simply-journal-patch=${JOURNAL_PATCH_SHA256} \
+      io.kasanova.simply-memory-patch=${MEMORY_PATCH_SHA256}
 ENTRYPOINT ["simply-kaspa-indexer"]
 CMD ["--help"]
