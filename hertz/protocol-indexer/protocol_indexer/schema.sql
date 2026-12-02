@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS protocol_indexer.pending (
     accepting_block bytea,
     queued_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE INDEX IF NOT EXISTS pending_queued_at_id ON protocol_indexer.pending (queued_at, transaction_id);
 
 CREATE TABLE IF NOT EXISTS protocol_indexer.canonical (
     transaction_id bytea PRIMARY KEY CHECK (octet_length(transaction_id) = 32),
