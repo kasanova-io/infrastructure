@@ -1,6 +1,7 @@
 """Real PostgreSQL cleanup bounds, wakeup ownership and planner regressions."""
 from concurrent.futures import ThreadPoolExecutor
 import time
+from types import SimpleNamespace
 
 from test_postgres import PostgresHarness
 from protocol_indexer.journal import _DISCARD_UNRELATED_SQL, capture_one, connect, discard_unrelated
@@ -12,6 +13,42 @@ class CleanupTests(PostgresHarness):
         self.accept(txid)
         self.body(txid, None)
         return txid
+
+    def test_capture_queue_uses_ordered_index_and_skips_locked_head(self):
+        self.db.execute("""INSERT INTO transactions_acceptances
+            SELECT decode(lpad(to_hex(i),64,'0'),'hex'),decode(repeat('ab',32),'hex')
+            FROM generate_series(1,10000) i""")
+        self.db.execute("""INSERT INTO transactions(transaction_id,payload,block_time)
+            SELECT decode(lpad(to_hex(i),64,'0'),'hex'),NULL,2000
+            FROM generate_series(1,10000) i""")
+        self.db.execute("ANALYZE protocol_indexer.pending; ANALYZE public.transactions")
+        head = [r["transaction_id"] for r in self.db.execute(
+            "SELECT transaction_id FROM protocol_indexer.pending ORDER BY queued_at,transaction_id LIMIT 2")]
+        queries = []
+
+        def execute(query, params=None):
+            queries.append(query)
+            return self.db.execute(query, params)
+
+        # Record the production selector while every operation still executes
+        # against the real database and its normal transaction context.
+        observed = SimpleNamespace(transaction=self.db.transaction, execute=execute)
+        with connect(self.db.info.dsn) as other, other.transaction():
+            other.execute("SELECT transaction_id FROM protocol_indexer.pending WHERE transaction_id=%s FOR UPDATE", (head[0],))
+            self.assertTrue(capture_one(observed))
+        self.assertEqual(self.scalar("SELECT transaction_id FROM protocol_indexer.pending WHERE transaction_id=%s", (head[0],)), head[0])
+        self.assertEqual(self.scalar("SELECT count(*) FROM protocol_indexer.pending WHERE transaction_id=%s", (head[1],)), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM protocol_indexer.pending"), 9999)
+        plan = self.db.execute("EXPLAIN (FORMAT JSON, ANALYZE FALSE) " + queries[0]).fetchone()["QUERY PLAN"][0]["Plan"]
+
+        def nodes(value):
+            yield value
+            for child in value.get("Plans", []):
+                yield from nodes(child)
+
+        rows = list(nodes(plan))
+        self.assertNotIn("Sort", [n["Node Type"] for n in rows])
+        self.assertEqual([n["Node Type"] for n in rows if n.get("Relation Name") == "pending"], ["Index Scan"])
 
     def test_batch_keeps_locked_missing_protocol_and_canonical_wakeups(self):
         protected = self.ingest()
