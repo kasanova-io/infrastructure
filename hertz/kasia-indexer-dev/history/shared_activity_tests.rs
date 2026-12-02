@@ -177,6 +177,85 @@ fn ready(activity: &mut Activity) -> Result<()> {
 
 #[test]
 #[ignore = "requires explicit disposable protocol_test_* PostgreSQL source"]
+fn activity_quiet_ack_keeps_handled_tuple_and_marks_new_work() -> Result<()> {
+    indexer_actors::set_watch_only_addresses(HashSet::new());
+    for network in ["mainnet", "testnet-10"] {
+        let (_temp, mut activity) = fixture(network)?;
+        let id = insert(&mut activity, &block()?)?;
+        activity.source.client.execute(
+            "UPDATE protocol_indexer.activity_transactions SET handled=true WHERE transaction_id=$1",
+            &[&id],
+        )?;
+        let before = activity.source.client.query_one(
+            "SELECT ctid::text,xmin::text FROM protocol_indexer.activity_transactions WHERE transaction_id=$1",
+            &[&id],
+        )?;
+        let identity = (before.get::<_, String>(0), before.get::<_, String>(1));
+        let (sender, receiver) = flume::bounded(4);
+        assert!(
+            activity
+                .run_one_with_fetch(|_| panic!("quiet handled work must not fetch"), &sender)?
+        );
+        let after = activity.source.client.query_one(
+            "SELECT ctid::text,xmin::text FROM protocol_indexer.activity_transactions WHERE transaction_id=$1",
+            &[&id],
+        )?;
+        assert_eq!(
+            identity,
+            (after.get::<_, String>(0), after.get::<_, String>(1))
+        );
+        assert_eq!(
+            activity.source.client.query_one(
+                "SELECT count(*) FROM protocol_indexer.activity_pending WHERE transaction_id=$1",
+                &[&id],
+            )?.get::<_, i64>(0),
+            0
+        );
+
+        let mut fresh = block()?;
+        fresh.transactions[0].outputs[0].value += 1;
+        let fresh_id = insert(&mut activity, &fresh)?;
+        activity.source.client.execute(
+            "INSERT INTO protocol_indexer.activity_pending(transaction_id) VALUES($1)",
+            &[&id],
+        )?;
+        assert!(
+            activity
+                .run_one_with_fetch(|_| panic!("unwatched new work must not fetch"), &sender)?
+        );
+        assert!(activity.source.client.query_one(
+            "SELECT handled FROM protocol_indexer.activity_transactions WHERE transaction_id=$1",
+            &[&fresh_id],
+        )?.get::<_, bool>(0));
+        let after_mixed = activity.source.client.query_one(
+            "SELECT ctid::text,xmin::text FROM protocol_indexer.activity_transactions WHERE transaction_id=$1",
+            &[&id],
+        )?;
+        assert_eq!(
+            identity,
+            (
+                after_mixed.get::<_, String>(0),
+                after_mixed.get::<_, String>(1)
+            )
+        );
+        assert_eq!(
+            activity
+                .source
+                .client
+                .query_one(
+                    "SELECT count(*) FROM protocol_indexer.activity_pending",
+                    &[],
+                )?
+                .get::<_, i64>(0),
+            0
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit disposable protocol_test_* PostgreSQL source"]
 fn activity_real_source_queue_retry_epoch_reopen_and_reacceptance() -> Result<()> {
     for network in ["mainnet", "testnet-10"] {
         let (temp, mut activity) = fixture(network)?;
