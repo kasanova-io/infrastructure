@@ -290,6 +290,8 @@ impl Activity {
         // Bulk quiet ACKs keep ordinary chain traffic out of per-payment RPC
         // and multi-roundtrip work. The same watch union is checked again by
         // the native factory and precise per-device dispatcher for real hits.
+        // Mark only new work, but delete the complete locked batch so already
+        // handled wakeups are acknowledged without rewriting their source row.
         let quiet = sql.execute("WITH quiet AS MATERIALIZED (
             SELECT p.transaction_id FROM protocol_indexer.activity_pending p
             JOIN public.transactions t USING(transaction_id)
@@ -301,8 +303,8 @@ impl Activity {
             ORDER BY p.available_at,p.transaction_id LIMIT 5000
             FOR UPDATE OF p,s SKIP LOCKED FOR SHARE OF t SKIP LOCKED),
             marked AS (UPDATE protocol_indexer.activity_transactions s SET handled=true FROM quiet q
-                WHERE s.transaction_id=q.transaction_id RETURNING s.transaction_id)
-            DELETE FROM protocol_indexer.activity_pending p USING marked m WHERE p.transaction_id=m.transaction_id",
+                WHERE s.transaction_id=q.transaction_id AND NOT s.handled RETURNING s.transaction_id)
+            DELETE FROM protocol_indexer.activity_pending p USING quiet q WHERE p.transaction_id=q.transaction_id",
             &[&epoch,&addresses])?;
         let row = sql.query_opt("UPDATE protocol_indexer.activity_pending SET available_at=clock_timestamp()+interval '1 second'
             WHERE transaction_id=(SELECT transaction_id FROM protocol_indexer.activity_pending
