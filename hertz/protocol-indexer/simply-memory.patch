@@ -1,0 +1,337 @@
+--- a/indexer/src/lib.rs
++++ b/indexer/src/lib.rs
+@@ -1,6 +1,7 @@
+ pub mod blocks;
+ pub mod checkpoint;
+ pub mod macros;
++pub mod memory_bound;
+ pub mod prune;
+ pub mod settings;
+ pub mod transactions;
+--- /dev/null
++++ b/indexer/src/memory_bound.rs
+@@ -0,0 +1,184 @@
++//! Bound allocation multipliers without changing a batch's contents or commit order.
++use std::sync::Arc;
++use tokio::sync::{OwnedSemaphorePermit, Semaphore};
++
++/// The payload must drop before the permit: the next RPC may allocate immediately.
++/// Rust drops fields in declaration order.
++pub struct BudgetedBatch<T> {
++    payload: T,
++    _permit: OwnedSemaphorePermit,
++}
++
++impl<T> BudgetedBatch<T> {
++    pub(crate) fn new(payload: T, permit: OwnedSemaphorePermit) -> Self {
++        Self { payload, _permit: permit }
++    }
++
++    pub(crate) fn payload(&self) -> &T {
++        &self.payload
++    }
++}
++
++pub(crate) struct BatchBudget {
++    slots: Arc<Semaphore>,
++}
++
++impl BatchBudget {
++    pub(crate) fn new() -> Self {
++        Self { slots: Arc::new(Semaphore::new(1)) }
++    }
++
++    pub(crate) async fn reserve(&self) -> OwnedSemaphorePermit {
++        self.slots.clone().acquire_owned().await.expect("private batch budget cannot close")
++    }
++}
++
++/// Cloning happens only when buffer_unordered requests another SQL chunk.
++pub(crate) fn owned_chunks<T: Clone>(values: &[T], batch_size: usize) -> impl Iterator<Item = Vec<T>> + '_ {
++    values.chunks(batch_size).map(|chunk| chunk.to_vec())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use futures_util::{StreamExt, stream};
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use std::time::Duration;
++    use tokio::sync::mpsc;
++
++    struct Payload {
++        slots: Arc<Semaphore>,
++        dropped: Arc<AtomicBool>,
++    }
++
++    impl Drop for Payload {
++        fn drop(&mut self) {
++            assert!(self.slots.try_acquire().is_err(), "RPC budget released before payload deallocation");
++            self.dropped.store(true, Ordering::SeqCst);
++        }
++    }
++
++    #[tokio::test]
++    async fn receiving_does_not_admit_another_rpc_before_processing_finishes() {
++        let budget = BatchBudget::new();
++        let dropped = Arc::new(AtomicBool::new(false));
++        let payload = Payload { slots: budget.slots.clone(), dropped: dropped.clone() };
++        let (sender, mut receiver) = mpsc::channel(1);
++        sender.send(BudgetedBatch::new(payload, budget.reserve().await)).await.unwrap_or_else(|_| panic!("receiver closed"));
++        let batch = receiver.recv().await.unwrap();
++        assert!(sender.capacity() == 1, "channel slot is free while its payload is processed");
++        assert!(!batch.payload().dropped.load(Ordering::SeqCst));
++        let next = budget.reserve();
++        tokio::pin!(next);
++        assert!(tokio::time::timeout(Duration::from_millis(10), &mut next).await.is_err());
++        // Production retains this batch through SQL and checkpoint enqueue.
++        drop(batch);
++        assert!(dropped.load(Ordering::SeqCst));
++        let next_permit = tokio::time::timeout(Duration::from_secs(1), next).await.unwrap();
++        drop(next_permit);
++    }
++
++    #[tokio::test]
++    async fn closing_receiver_releases_queued_payload_before_admitting_next_rpc() {
++        let budget = BatchBudget::new();
++        let dropped = Arc::new(AtomicBool::new(false));
++        let (sender, receiver) = mpsc::channel(1);
++        sender
++            .send(BudgetedBatch::new(Payload { slots: budget.slots.clone(), dropped: dropped.clone() }, budget.reserve().await))
++            .await
++            .unwrap_or_else(|_| panic!("receiver closed"));
++        drop(receiver);
++        assert!(dropped.load(Ordering::SeqCst));
++        let permit = tokio::time::timeout(Duration::from_secs(1), budget.reserve()).await.unwrap();
++        drop(permit);
++    }
++
++    #[tokio::test]
++    async fn cancelling_consumer_drops_payload_and_returns_the_rpc_budget() {
++        let budget = BatchBudget::new();
++        let dropped = Arc::new(AtomicBool::new(false));
++        let batch = BudgetedBatch::new(Payload { slots: budget.slots.clone(), dropped: dropped.clone() }, budget.reserve().await);
++        let (started, ready) = tokio::sync::oneshot::channel();
++        let consumer = tokio::spawn(async move {
++            let held = batch;
++            started.send(()).unwrap();
++            std::future::pending::<()>().await;
++            drop(held);
++        });
++        ready.await.unwrap();
++        assert!(!dropped.load(Ordering::SeqCst));
++        consumer.abort();
++        assert!(consumer.await.unwrap_err().is_cancelled());
++        assert!(dropped.load(Ordering::SeqCst));
++        let permit = tokio::time::timeout(Duration::from_secs(1), budget.reserve()).await.unwrap();
++        drop(permit);
++    }
++
++    struct Tracked {
++        id: usize,
++        live: Arc<AtomicUsize>,
++        peak: Arc<AtomicUsize>,
++        is_clone: bool,
++    }
++
++    impl Clone for Tracked {
++        fn clone(&self) -> Self {
++            let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
++            self.peak.fetch_max(live, Ordering::SeqCst);
++            Self { id: self.id, live: self.live.clone(), peak: self.peak.clone(), is_clone: true }
++        }
++    }
++
++    impl Drop for Tracked {
++        fn drop(&mut self) {
++            if self.is_clone {
++                self.live.fetch_sub(1, Ordering::SeqCst);
++            }
++        }
++    }
++
++    fn values(count: usize) -> (Vec<Tracked>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
++        let live = Arc::new(AtomicUsize::new(0));
++        let peak = Arc::new(AtomicUsize::new(0));
++        let values = (0..count).map(|id| Tracked { id, live: live.clone(), peak: peak.clone(), is_clone: false }).collect();
++        (values, live, peak)
++    }
++
++    #[test]
++    fn chunks_do_not_clone_the_whole_input_before_sql_starts() {
++        let (values, live, peak) = values(1003);
++        let mut chunks = owned_chunks(&values, 25);
++        assert_eq!(live.load(Ordering::SeqCst), 0);
++        let first = chunks.next().unwrap();
++        assert_eq!(first.iter().map(|v| v.id).collect::<Vec<_>>(), (0..25).collect::<Vec<_>>());
++        assert_eq!(live.load(Ordering::SeqCst), 25);
++        drop(first);
++        assert_eq!(live.load(Ordering::SeqCst), 0);
++        assert_eq!(peak.load(Ordering::SeqCst), 25);
++    }
++
++    #[tokio::test]
++    async fn concurrent_sql_chunks_have_bounded_copies_and_preserve_every_row() {
++        let (values, live, peak) = values(1003);
++        let mut rows = stream::iter(owned_chunks(&values, 25).map(|chunk| async move {
++            tokio::task::yield_now().await;
++            chunk.iter().map(|v| v.id).collect::<Vec<_>>()
++        }))
++        .buffer_unordered(3)
++        .collect::<Vec<_>>()
++        .await
++        .into_iter()
++        .flatten()
++        .collect::<Vec<_>>();
++        rows.sort_unstable();
++        assert_eq!(rows, (0..1003).collect::<Vec<_>>());
++        assert_eq!(live.load(Ordering::SeqCst), 0);
++        assert!(peak.load(Ordering::SeqCst) <= 3 * 25);
++    }
++
++    #[test]
++    fn empty_and_partial_final_chunks_keep_the_original_boundaries() {
++        assert_eq!(owned_chunks::<u8>(&[], 3).collect::<Vec<_>>(), Vec::<Vec<u8>>::new());
++        assert_eq!(owned_chunks(&[1, 2, 3, 4], 3).collect::<Vec<_>>(), vec![vec![1, 2, 3], vec![4]]);
++    }
++}
+--- a/indexer/src/virtual_chain/fetch_virtual_chain.rs
++++ b/indexer/src/virtual_chain/fetch_virtual_chain.rs
+@@ -1,3 +1,4 @@
++use crate::memory_bound::{BatchBudget, BudgetedBatch};
+ use crate::settings::Settings;
+ use crate::web::model::metrics::Metrics;
+ use deadpool::managed::{Object, Pool};
+@@ -20,12 +21,13 @@
+     metrics: Arc<RwLock<Metrics>>,
+     start_vcp: Arc<AtomicBool>,
+     kaspad_pool: Pool<KaspadManager, Object<KaspadManager>>,
+-    sender: Sender<GetVirtualChainFromBlockV2Response>,
++    sender: Sender<BudgetedBatch<GetVirtualChainFromBlockV2Response>>,
+ ) {
+     let poll_interval = Duration::from_millis(settings.cli_args.vcp_interval);
+     let err_delay = Duration::from_secs(5);
+ 
+     let mut start_hash = settings.checkpoint;
++    let budget = BatchBudget::new();
+ 
+     loop {
+         if signal_handler.is_shutdown() {
+@@ -36,6 +38,12 @@
+             debug!("Virtual chain processor waiting for start notification");
+             sleep(err_delay).await;
+             continue;
++        }
++
++        // Reserve before the RPC allocates a Full response, not after receiving it.
++        let permit = budget.reserve().await;
++        if signal_handler.is_shutdown() || sender.is_closed() {
++            return;
+         }
+ 
+         debug!("Getting virtual chain from start_hash {}", start_hash);
+@@ -56,7 +64,7 @@
+                     start_hash = *res.added_chain_block_hashes.last().unwrap();
+                     let last_daa_score = res.chain_block_accepted_transactions.last().unwrap().chain_block_header.daa_score.unwrap();
+ 
+-                    if sender.send(res).await.is_err() {
++                    if sender.send(BudgetedBatch::new(res, permit)).await.is_err() {
+                         return; // persister dropped — shutdown
+                     }
+ 
+--- a/indexer/src/virtual_chain/process_virtual_chain.rs
++++ b/indexer/src/virtual_chain/process_virtual_chain.rs
+@@ -1,4 +1,5 @@
+ use crate::checkpoint::{CheckpointBlock, CheckpointOrigin};
++use crate::memory_bound::BudgetedBatch;
+ use crate::settings::Settings;
+ use crate::virtual_chain::accept_transactions::accept_transactions;
+ use crate::virtual_chain::add_chain_blocks::add_chain_blocks;
+@@ -27,7 +28,7 @@
+     checkpoint_queue: Arc<ArrayQueue<CheckpointBlock>>,
+     database: KaspaDbClient,
+     mapper: KaspaDbMapper,
+-    mut receiver: Receiver<GetVirtualChainFromBlockV2Response>,
++    mut receiver: Receiver<BudgetedBatch<GetVirtualChainFromBlockV2Response>>,
+ ) {
+     let batch_scale = settings.cli_args.batch_scale;
+     let batch_concurrency = settings.cli_args.batch_concurrency;
+@@ -41,7 +42,8 @@
+     let start_time = Instant::now();
+     let mut synced = false;
+ 
+-    while let Some(res) = receiver.recv().await {
++    while let Some(batch) = receiver.recv().await {
++        let res = batch.payload();
+         let added_blocks_count = res.added_chain_block_hashes.len();
+         let last_header = &res.chain_block_accepted_transactions.last().unwrap().chain_block_header;
+         let checkpoint_block = CheckpointBlock {
+@@ -137,5 +139,8 @@
+             );
+             synced = true;
+         }
++        // Keep the RPC budget through persistence and checkpoint enqueue. The
++        // response drops before its permit admits another allocation.
++        drop(batch);
+     }
+ }
+--- a/indexer/src/virtual_chain/accept_transactions.rs
++++ b/indexer/src/virtual_chain/accept_transactions.rs
+@@ -1,3 +1,4 @@
++use crate::memory_bound::owned_chunks;
+ use crate::settings::Settings;
+ use crate::transactions::process_transactions::{insert_tx_addr, insert_tx_script, insert_txs};
+ use futures_util::{StreamExt, stream};
+@@ -102,8 +103,8 @@
+     debug!("Processing {} {}", values.len(), key);
+     let mut values = values;
+     values.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+-    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+-    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
++    let chunks = owned_chunks(&values, batch_size);
++    let rows_affected = stream::iter(chunks.map(|chunk| {
+         let db = database.clone();
+         async move { db.insert_transaction_acceptances(&chunk).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+     }))
+--- a/indexer/src/transactions/process_transactions.rs
++++ b/indexer/src/transactions/process_transactions.rs
+@@ -1,5 +1,6 @@
+ use crate::blocks::fetch_blocks::TransactionData;
+ use crate::checkpoint::{CheckpointBlock, CheckpointOrigin};
++use crate::memory_bound::owned_chunks;
+ use crate::settings::Settings;
+ use crate::web::model::metrics::Metrics;
+ use crossbeam_queue::ArrayQueue;
+@@ -192,8 +193,8 @@
+     debug!("Processing {} {}", values.len(), key);
+     let mut values = values;
+     values.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+-    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+-    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
++    let chunks = owned_chunks(&values, batch_size);
++    let rows_affected = stream::iter(chunks.map(|chunk| {
+         let db = database.clone();
+         async move { db.insert_transactions(&chunk, upsert_inputs).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+     }))
+@@ -212,8 +213,8 @@
+     let mut values = values;
+     values
+         .sort_by(|a, b| a.address.cmp(&b.address).then(a.block_time.cmp(&b.block_time)).then(a.transaction_id.cmp(&b.transaction_id)));
+-    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+-    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
++    let chunks = owned_chunks(&values, batch_size);
++    let rows_affected = stream::iter(chunks.map(|chunk| {
+         let db = database.clone();
+         async move { db.insert_address_transactions(&chunk).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+     }))
+@@ -241,8 +242,8 @@
+             .then(a.block_time.cmp(&b.block_time))
+             .then(a.transaction_id.cmp(&b.transaction_id))
+     });
+-    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+-    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
++    let chunks = owned_chunks(&values, batch_size);
++    let rows_affected = stream::iter(chunks.map(|chunk| {
+         let db = database.clone();
+         async move { db.insert_script_transactions(&chunk).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+     }))

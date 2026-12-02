@@ -72,5 +72,13 @@
     "independent_retry_tests": 6,
     "scope": "output-evidence startup and expired archive network checks defer without admission; wrong network and storage failures stay fatal",
     "activation": "image built and tested; runtime deployment tracked in task evidence"
+  },
+  "simply_memory": {
+    "upstream_revision": "7b01229d8960f8f53f909ee0e69fb628053ac8ae",
+    "patch_sha256": "760989b4c58c41868c25579260f04a170d81794604adac1058d409026d228e35",
+    "memory_patch_sha256": "fd0e7db9ceec75980bbe14850c6da882752b2a79b3886ccacb2922b27b7334b8",
+    "build_manifest": "9498152895e05a7608bd46b69535f050bc80271a4d1abc2935c56d2c568335d8",
+    "image": "sha256:be4f9fd3f551757c206b7fd4e97421c8146a6b782b18cc991a4c7cbc80758838",
+    "allocation_bound": "One active full RPC batch, retained through checkpoint enqueue; lazy SQL chunk copies. Not an absolute byte cap."
   }
 }
