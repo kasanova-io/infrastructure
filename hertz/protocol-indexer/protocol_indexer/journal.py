@@ -11,6 +11,17 @@ from .routing import Family, native_chat, native_social, output_evidence, route
 from .source import SIMPLY_REVISION
 
 
+_DISCARD_UNRELATED_SQL = """WITH doomed AS MATERIALIZED (
+    SELECT q.ctid FROM protocol_indexer.pending q
+    JOIN public.transactions t USING (transaction_id)
+    WHERE NOT protocol_indexer.is_candidate(t.payload)
+      AND NOT EXISTS (SELECT 1 FROM protocol_indexer.canonical c
+                      WHERE c.transaction_id = q.transaction_id)
+    LIMIT %s FOR UPDATE OF q SKIP LOCKED)
+DELETE FROM protocol_indexer.pending p
+WHERE p.ctid = ANY(ARRAY(SELECT ctid FROM doomed))"""
+
+
 def connect(dsn):
     return psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
 
@@ -140,15 +151,10 @@ def discard_unrelated(conn, limit=5000):
     if not 1 <= limit <= 100000:
         raise ValueError("cleanup batch size must be 1..100000")
     with conn.transaction():
-        result = conn.execute("""
-            DELETE FROM protocol_indexer.pending p WHERE p.transaction_id IN (
-                SELECT q.transaction_id FROM protocol_indexer.pending q
-                JOIN public.transactions t USING (transaction_id)
-                WHERE NOT protocol_indexer.is_candidate(t.payload)
-                  AND NOT EXISTS (SELECT 1 FROM protocol_indexer.canonical c
-                                  WHERE c.transaction_id = q.transaction_id)
-                LIMIT %s FOR UPDATE OF q SKIP LOCKED)
-        """, (limit,))
+        # Keep the locked batch materialized and delete its exact heap tuples.
+        # An IN semi-join can scan the entire pending queue a second time even
+        # for a small batch. Row locks keep these ctids stable in this statement.
+        result = conn.execute(_DISCARD_UNRELATED_SQL, (limit,))
         return result.rowcount
 
 
