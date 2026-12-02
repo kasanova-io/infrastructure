@@ -31,7 +31,7 @@ The active Hertz Caddyfile must contain the exact managed block from
 ## Shared Chats image
 
 The Dockerfile builds only the chat service from
-[KaspaSilver/KaChat-Indexer](https://github.com/KaspaSilver/KaChat-Indexer/tree/879d34a0840c3af0117bc6de7f0ffeeda53c9338/kasia-indexer),
+[KaspaSilver/K-Digital-Freedom-Indexer](https://github.com/KaspaSilver/K-Digital-Freedom-Indexer/tree/879d34a0840c3af0117bc6de7f0ffeeda53c9338/kasia-indexer),
 pinned to `879d34a0840c3af0117bc6de7f0ffeeda53c9338`. Its locked Rust workspace
 tests run during the image build. Both `ciph_msg:1` and `kchat:1` enter the same
 parser. Kasanova continues writing `ciph_msg:1`.
