@@ -1,0 +1,6 @@
+# Supply the exact retained immutable image as the retained_source OCI context.
+# This changes only the pure binding reader; other role behavior stays held.
+FROM retained_source
+COPY --chown=0:0 --chmod=0644 protocol_indexer/source.py /app/protocol_indexer/source.py
+ARG SOURCE_CONTRACT_SHA256
+LABEL io.kasanova.protocol-source-contract=${SOURCE_CONTRACT_SHA256}
