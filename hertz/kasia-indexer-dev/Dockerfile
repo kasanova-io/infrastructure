@@ -4,11 +4,11 @@
 FROM rust:1.89.0-alpine3.20@sha256:8476b180807ca64ba3af8ddaaf4197d2238e0607a18628d797b3d2ed3d8ba527 AS build
 RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static curl
 ARG UPSTREAM_REVISION=879d34a0840c3af0117bc6de7f0ffeeda53c9338
-ADD https://github.com/KaspaSilver/KaChat-Indexer/archive/${UPSTREAM_REVISION}.tar.gz /tmp/upstream.tar.gz
-RUN echo "33cdbcee4fa45cb691d55d8136fc37499a42ffd300f2311bba1b70f15b27d4d4  /tmp/upstream.tar.gz" | sha256sum -c -
+ADD https://github.com/KaspaSilver/K-Digital-Freedom-Indexer/archive/${UPSTREAM_REVISION}.tar.gz /tmp/upstream.tar.gz
+RUN echo "8cae864ed96ba26c5e7f3878ce42063f816d6dfb9a2773bb3b03a4c20e215c34  /tmp/upstream.tar.gz" | sha256sum -c -
 WORKDIR /src
 RUN tar -xzf /tmp/upstream.tar.gz --strip-components=2 \
-    "KaChat-Indexer-${UPSTREAM_REVISION}/kasia-indexer"
+    "K-Digital-Freedom-Indexer-${UPSTREAM_REVISION}/kasia-indexer"
 # Use the upstream lockfile, including the pinned Kaspa/fjall git dependencies.
 ENV CARGO_BUILD_JOBS=3
 COPY upstream-current.patch /tmp/upstream-current.patch
@@ -56,7 +56,7 @@ RUN cargo build --locked --release -p indexer
 FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS runtime
 RUN apk add --no-cache ca-certificates libssl3 libcrypto3 libgcc
 ARG UPSTREAM_REVISION=879d34a0840c3af0117bc6de7f0ffeeda53c9338
-LABEL org.opencontainers.image.source="https://github.com/KaspaSilver/KaChat-Indexer" \
+LABEL org.opencontainers.image.source="https://github.com/KaspaSilver/K-Digital-Freedom-Indexer" \
       org.opencontainers.image.revision="${UPSTREAM_REVISION}"
 WORKDIR /app
 COPY --from=build /src/target/release/indexer /app/indexer

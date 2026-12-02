@@ -358,7 +358,11 @@ BEGIN
         END IF;
     END IF;
     INSERT INTO protocol_indexer.activity_pending(transaction_id) VALUES(txid)
-    ON CONFLICT(transaction_id) DO UPDATE SET available_at=clock_timestamp();
+    ON CONFLICT(transaction_id) DO UPDATE SET available_at=clock_timestamp()
+    WHERE protocol_indexer.activity_pending.available_at>clock_timestamp();
+    -- A due row already represents this wakeup. Keep its queue position without
+    -- another indexed timestamp rewrite; still wake a deferred native retry.
+    -- ON CONFLICT retains the row lock even when the update predicate is false.
     -- queued_at and observed_at stay fixed across revision/acceptance changes.
     RETURN NULL;
 END;
