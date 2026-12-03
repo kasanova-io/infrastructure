@@ -39,8 +39,10 @@ Missing, repeated or changed placeholders reject the result. Large messages use
 bounded batches. Input instructions are treated as text to translate, and the
 provider must return the exact structured translation schema and a completed
 generation. Blocked, truncated or malformed generations are not cached.
-Provider generation has a five-second total deadline; the
-endpoint uses the existing rate limiter and a seven-second cache/provider budget.
+Provider generation has a twelve-second total deadline. The endpoint uses the
+existing rate limiter, a fifteen-second cache/provider budget, and a
+seventeen-second route deadline. Concurrent requests share the result within
+that budget instead of starting another generation.
 
 Include `compose.translations.yaml` with the existing candidate, Social and
 ingress overlays to enable translation. Set `PROTOCOL_TRANSLATION_API_KEY_PATH`
