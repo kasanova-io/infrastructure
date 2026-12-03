@@ -15,6 +15,8 @@ use std::{
 };
 use tower::ServiceExt;
 
+const SLOW_RESPONSE_MODE: usize = 16;
+
 struct CacheDirectory(PathBuf);
 impl CacheDirectory {
     fn new() -> Self {
@@ -70,7 +72,12 @@ impl Provider {
                 assert!(body["texts"].as_array().unwrap().iter().map(|v|v.as_str().unwrap().chars().count()).sum::<usize>()<=25000);
                 assert!(body.get("source").is_none(),"source language must be detected");
                 calls.lock().await.push(body.clone());
-                tokio::time::sleep(Duration::from_millis(75)).await;
+                let delay = if mode.load(Ordering::Relaxed) == SLOW_RESPONSE_MODE {
+                    Duration::from_millis(10500)
+                } else {
+                    Duration::from_millis(75)
+                };
+                tokio::time::sleep(delay).await;
                 match mode.load(Ordering::Relaxed) {
                     1=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":"private provider diagnostic"}))),
                     2=>(StatusCode::OK,Json(json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"translations\":[]}"}]}}]}))),
@@ -298,18 +305,22 @@ async fn pure_translation_cache_survives_restart_and_scopes_target_text_and_sour
     restarted.cache.close().await;
 }
 #[tokio::test]
-async fn pure_translation_concurrent_processes_share_one_generation() {
+async fn pure_translation_concurrent_processes_share_a_slow_generation() {
     let provider = Provider::start().await;
+    provider.mode.store(SLOW_RESPONSE_MODE, Ordering::Relaxed);
     let dir = CacheDirectory::new();
     let one = provider.translator(&dir.database()).await;
     let two = provider.translator(&dir.database()).await;
     let text = input("こんにちは");
     let (first, second) = tokio::join!(
-        one.translate(&text, Target::En),
-        two.translate(&text, Target::En)
+        one.translate(&text, Target::Es),
+        two.translate(&text, Target::Es)
     );
-    assert_eq!(first.unwrap().0.text, "Hello");
-    assert_eq!(second.unwrap().0.text, "Hello");
+    let (first, first_cached) = first.unwrap();
+    let (second, second_cached) = second.unwrap();
+    assert_eq!(first.text, "Hola");
+    assert_eq!(second.text, "Hola");
+    assert_ne!(first_cached, second_cached);
     assert_eq!(provider.count().await, 1);
     one.cache.close().await;
     two.cache.close().await;
@@ -588,7 +599,9 @@ async fn postgres_translation_router_uses_current_public_text_edits_revocations_
         "/get-translation?id={}&kind=broadcast&target=es",
         "0a".repeat(32)
     );
+    provider.mode.store(SLOW_RESPONSE_MODE, Ordering::Relaxed);
     let (status, headers, response) = get(&router, &endpoint).await;
+    provider.mode.store(0, Ordering::Relaxed);
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(response["translatedText"], "Hola");
