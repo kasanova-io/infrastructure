@@ -20,11 +20,13 @@
      fn shared_protocols_enabled(&self) -> bool { self.shared.as_ref().is_some_and(|b| b.read_contract == crate::shared_rooms::ReadContract::Unified) }
 --- a/K-webserver/src/web_server.rs
 +++ b/K-webserver/src/web_server.rs
-@@ -293,6 +293,7 @@
+@@ -293,6 +293,9 @@
          } else { routes };
++        let routes = if self.app_state.db.shared_protocols_enabled() {
++            routes.route("/get-vote-withdrawal-details", get(crate::tip_counts::handle_vote_withdrawal))
++        } else { routes };
+         let routes = routes.layer(TimeoutLayer::new(timeout_duration));
          let routes = if self.app_state.db.shared_protocols_enabled() {
-             routes.route("/get-translation", get(crate::translations::translate))
-+                .route("/get-vote-withdrawal-details", get(crate::tip_counts::handle_vote_withdrawal))
-         } else { routes };
-         routes
-             .layer(prometheus_layer)
+             routes.route(
+                 "/get-translation",
+                 get(crate::translations::translate)
