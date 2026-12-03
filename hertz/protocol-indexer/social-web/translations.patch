@@ -91,13 +91,22 @@
      }
  
      pub fn create_router(&self) -> Router {
-@@ -283,6 +290,9 @@
+@@ -283,10 +290,17 @@
              routes.route("/get-broadcasts", get(crate::shared_rooms::broadcasts))
                  .route("/broadcast-channels", get(crate::shared_rooms::channels))
                  .route("/get-tip-details", get(crate::tip_counts::handle_tip_details))
 +        } else { routes };
++        let routes = routes.layer(TimeoutLayer::new(timeout_duration));
 +        let routes = if self.app_state.db.shared_protocols_enabled() {
-+            routes.route("/get-translation", get(crate::translations::translate))
++            routes.route(
++                "/get-translation",
++                get(crate::translations::translate)
++                    .layer(TimeoutLayer::new(crate::translations::ROUTE_TIMEOUT)),
++            )
          } else { routes };
          routes
              .layer(prometheus_layer)
+-            .layer(TimeoutLayer::new(timeout_duration))
+             .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB limit
+             .layer(
+                 CorsLayer::new()

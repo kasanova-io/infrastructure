@@ -994,5 +994,42 @@
     "scope": "On-demand current-public-text Gemini 3.5 Flash-Lite translation to en/es on unbilled Free tier; explicit provider opt-in, typed completed generations, persistent SQLite cache; no native projection writes or activation",
     "activated": false,
     "live_provider_verified": false
+  },
+  "translation_deadline_candidate": {
+    "based_on": "63431a6ccedcb20a85b7fecd579fc73027c5c8309cff4e22fc4a4e87941f597e",
+    "scope": "Allow slow public translations within bounded provider, lookup and route deadlines",
+    "activated": false,
+    "source_manifest": "29cc7e2c7da2bdaa657a6e734a5b5af2242da71174e8787056f3587f7ab97b18",
+    "files_sha256": {
+      "Dockerfile": "369f9170950601121734c1c73cdc8f1d6e259410d0b32327bf40a30c0df81bd3",
+      "prepare_web.py": "4f4a3aeb63ab00045e8c92d68a0c8a828395802ef8a87dbcac1cabd3fefba2a5",
+      "shared-api.patch": "fcb4d605ee1896b99e560cb6398c694fff1a5d31620992d33ad43081f2eb9814",
+      "shared_rooms.rs": "e380a88f46ce39890867ddec1f15190da30491439df97727221fedad69cf47ef",
+      "shared_room_tests.rs": "cc9f09366663e2bbc67fecdc1feeff7ea23d7234422bc1655958630925a65c52",
+      "shared_reads.rs": "53f2a946220c6fb9ab99efdef8857155ee3cda4f921ec21172d9a90e5ff734e2",
+      "shared_read_tests.rs": "5734a667aae695183f6df27e279b0ef1e1d961c759c720eb52924987d18b0857",
+      "shared-read-api.patch": "2dff5310a44038777cebd3883cabc492c1803def9b749a21244b23db9d5b7b37",
+      "Cargo.lock": "853223568add6176c80adf30b96c0bb6741443fbb68fc1f3248cce867d9ec048",
+      "tip_counts.rs": "292166a9e16d7eb9a33e71d6224052008bf330520ee66fb228b85744457fb16f",
+      "tip-counts.patch": "f5578664db2e7b60a39a5177a22040c54bdf503335d587720bf65ba7f99a98e0",
+      "protocol-metadata.patch": "4663785b70909eaa66e5dfc1c78237480d66f362335214495f41d11546d94f58",
+      "unified-feed.patch": "205f3d57c736352b7b70497ba9223ea860d668f5c5db2c74fe07df9fe3aedb77",
+      "edited-metadata.patch": "dc863f4e40c65dc8c984ba11d82a05814a9e1bcb55c09397b1835ac950bebe91",
+      "shared_room_schema.sql": "8f33828bbec280aca6412e5c577ea3a53d63bd667a8ef1411cdf2f860f76f382",
+      "shared_read_schema.sql": "45e2f787297fd4b1b25b93adeda4be9d4f2eb01bb65d5701a297904d11d1da03",
+      "shared_edit_authorization.sql": "d42afbeecd7c96f716b0b38cc77b4255dd6445694f069d23147f8b64eb1edd89",
+      "shared_unquote_order.sql": "e972503ba710a99a9114f0f6dc9c71c110b67139c1ae4484d1d7404a9afa7235",
+      "shared_social_schema.sql": "304fc8be6937b07c65083a304ac7b5097d1065602fbe42c7e324cb855c996aad",
+      "shared_kaposts_schema.sql": "e6b10705f47ecb58eb1f61f5946d5897c65d6a2ee7f2a8611f2e452db3b7e4f7",
+      "historical-author-keys.patch": "ef2eed4659c5a52c9674843f9123c57fb60a88dec3acbb31fe5d2a7716c1e020",
+      "exact-vote-details.patch": "7e80616ccdf6148f45e6a5fe8d9a9d800c22fc5d4a26ba1ada323764560e4c48",
+      "content-search.patch": "6eca1c9ec4584566c40404bc02009108d060e86e994d0311dbec33bcba96794d",
+      "poll-results.patch": "472edefc17f71274a511e6db506d95fb8415c7fd54e26f8ca83e2730761a5cb6",
+      "alias-links.patch": "57516db31a16961f2ed2aaa26f55c968b816341b73b3f1f4e53794dcef8aab2c",
+      "translations.rs": "476a1c289958183bcd7abc4a1481aba7c19676b0295c801b373ed2ef1f1304a3",
+      "translations_tests.rs": "09dad3858232577e972e7e2c81a4d3be11d935492389ff28414b9ed0e4a3b647",
+      "translations.patch": "092a246c7c9d3dd028b29016b574a1c6b8b6bc7e569309525bcb9c84859266ae",
+      "vote-withdrawal.patch": "9e3791f69d9cac6b7c17cbdf2e53949e3fca7d823f870b14192973a74d4fdca5"
+    }
   }
 }
