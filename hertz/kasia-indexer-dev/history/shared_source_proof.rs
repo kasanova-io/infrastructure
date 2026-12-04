@@ -2,7 +2,7 @@
 //! V0 transaction identity excludes input signatures/sigops/mass; none authorize sender.
 use super::history::{HistoryTx, configured_prefix};
 use super::shared_ingestion::{JournalBatch, JournalTx, native_chat_payload};
-use super::shared_notifications::{Source, source_identity};
+use super::shared_notifications::{Source, SourceIdentityConflict, source_identity};
 use anyhow::{Context, Result, ensure};
 use fjall::{PartitionCreateOptions, TxKeyspace};
 use indexer_actors::push::funds_transaction_id;
@@ -426,29 +426,30 @@ fn known_projection(
     if !db.partition_exists(config) && !db.partition_exists(ledger) {
         return Ok(None);
     }
-    ensure!(
-        db.partition_exists(config) && db.partition_exists(ledger),
-        "source proof incomplete native authority"
-    );
+    if !(db.partition_exists(config) && db.partition_exists(ledger)) {
+        return Err(OperationalFailure.into());
+    }
     let config = db.open_partition(config, PartitionCreateOptions::default())?;
     let ledger = db.open_partition(ledger, PartitionCreateOptions::default())?;
     let read = db.read_tx();
-    ensure!(
-        read.get(&config, b"network")?
-            .is_some_and(|v| v.as_ref() == request.network.as_bytes())
-            && read
-                .get(&config, b"source_id")?
-                .is_some_and(|v| v.as_ref() == request.source_id.as_bytes()),
-        "source proof native authority differs"
-    );
+    if !(read
+        .get(&config, b"network")?
+        .is_some_and(|v| v.as_ref() == request.network.as_bytes())
+        && read
+            .get(&config, b"source_id")?
+            .is_some_and(|v| v.as_ref() == request.source_id.as_bytes()))
+    {
+        return Err(AuthorityFailure.into());
+    }
     let Some(raw) = read.get(&ledger, id)? else {
         return Ok(None);
     };
-    ensure!(
-        raw.len() <= 2 * MAX_SOURCE_BYTES,
-        "source proof native projection size bound"
-    );
-    Ok(Some(serde_json::from_slice(raw.as_ref())?))
+    if raw.len() > 2 * MAX_SOURCE_BYTES {
+        return Err(OperationalFailure.into());
+    }
+    Ok(Some(
+        serde_json::from_slice(raw.as_ref()).map_err(|_| OperationalFailure)?,
+    ))
 }
 
 fn canonical(
@@ -477,10 +478,16 @@ fn parent_row(sql: &mut postgres::Transaction<'_>, id: &[u8]) -> Result<Value> {
     // accounts for JSON keys/escaping/hex expansion before transfer or parsing.
     let row=sql.query_opt("SELECT CASE WHEN cardinality(t.inputs) BETWEEN 1 AND 1024
         AND cardinality(t.outputs) BETWEEN 1 AND 1024
-        AND coalesce(octet_length(t.payload),0)+coalesce(octet_length(t.subnetwork_id),0)
-          +coalesce((SELECT sum(coalesce(octet_length(i.signature_script),0)+coalesce(octet_length(i.previous_outpoint_script),0)+64) FROM unnest(t.inputs) i),0)
-          +coalesce((SELECT sum(coalesce(octet_length(o.script_public_key),0)+coalesce(octet_length(o.script_public_key_address),0)+64) FROM unnest(t.outputs) o),0)<=$2
-        THEN CASE WHEN octet_length(to_jsonb(t)::text)<=$2 THEN to_jsonb(t)::text ELSE NULL END ELSE NULL END
+        THEN CASE WHEN coalesce(octet_length(t.transaction_id),0)::bigint
+          +coalesce(octet_length(t.hash),0)+coalesce(octet_length(t.block_hash),0)
+          +coalesce(octet_length(t.payload),0)+coalesce(octet_length(t.subnetwork_id),0)
+          +coalesce((SELECT sum(coalesce(octet_length(i.previous_outpoint_hash),0)::bigint
+              +coalesce(octet_length(i.signature_script),0)+coalesce(octet_length(i.previous_outpoint_script),0)
+              +coalesce(octet_length(i.covenant_id),0)+64) FROM unnest(t.inputs) i),0)
+          +coalesce((SELECT sum(coalesce(octet_length(o.script_public_key),0)::bigint
+              +coalesce(octet_length(o.script_public_key_address),0)+coalesce(octet_length(o.covenant_id),0)+64)
+              FROM unnest(t.outputs) o),0)<=$2::bigint
+        THEN CASE WHEN octet_length(to_jsonb(t)::text)<=$2::bigint THEN to_jsonb(t)::text ELSE NULL END ELSE NULL END ELSE NULL END
         FROM public.transactions t WHERE transaction_id=$1",&[&id,&limit])?
         .context("source proof parent source row missing")?;
     let raw: Option<String> = row.get(0);
@@ -533,7 +540,7 @@ fn snapshot_from(db: &TxKeyspace, request: SourceBatch, mut source: Source) -> R
         native_chat_payload(&hex(&bytea(&body["payload"], MAX_SOURCE_BYTES)?)),
         "source proof private payload required"
     );
-    let known = known_projection(db, &request, &id).map_err(|_| AuthorityFailure)?;
+    let known = known_projection(db, &request, &id)?;
     let funding = if known.is_none() {
         ensure!(
             accepting.is_some(),
@@ -571,8 +578,14 @@ fn mapping_identity(
     binding: &Value,
     request: &SourceBatch,
 ) -> Result<()> {
-    if source_identity(sql, binding, &request.network).map_err(|_| AuthorityFailure)?
-        != request.source_id
+    let identity = source_identity(sql, binding, &request.network).map_err(|error| {
+        if error.is::<SourceIdentityConflict>() {
+            AuthorityFailure.into()
+        } else {
+            error
+        }
+    })?;
+    if identity != request.source_id
         || binding["source_revision"].as_str() != Some(MAPPING_REVISION)
         || sql
             .query_one(

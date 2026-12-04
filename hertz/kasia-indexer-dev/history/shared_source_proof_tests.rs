@@ -310,6 +310,66 @@ fn raw_parent_sql_size_guards_and_actual_sdk_output_identity() -> Result<()> {
     let body = parent_row(&mut sql, &id)?;
     assert_eq!(retained_parent(&body, &id)?.outputs[0].value, 99783880);
     sql.commit()?;
+    // Make JSON conversion fail before it can materialize any row. This
+    // proves oversized raw bytes are rejected by the precheck, not merely by
+    // the final post-serialization text guard.
+    source.client.batch_execute("CREATE FUNCTION public.to_jsonb(anyelement) RETURNS jsonb LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'source_parent_serialization_guard_probe'; END $$")?;
+    let mut sql = source.client.build_transaction().read_only(true).start()?;
+    sql.batch_execute("SET LOCAL search_path=public,pg_catalog")?;
+    let error = parent_row(&mut sql, &id).err().unwrap();
+    assert_eq!(
+        error
+            .downcast_ref::<postgres::Error>()
+            .unwrap()
+            .as_db_error()
+            .unwrap()
+            .message(),
+        "source_parent_serialization_guard_probe"
+    );
+    drop(sql);
+    let oversized = vec![0u8; MAX_SOURCE_BYTES + 1];
+    for field in ["hash", "block_hash", "subnetwork_id"] {
+        source.client.execute(
+            &format!("UPDATE transactions SET {field}=$2 WHERE transaction_id=$1"),
+            &[&id, &oversized],
+        )?;
+        let mut sql = source.client.build_transaction().read_only(true).start()?;
+        sql.batch_execute("SET LOCAL search_path=public,pg_catalog")?;
+        assert_eq!(
+            parent_row(&mut sql, &id).err().unwrap().to_string(),
+            "source proof parent source size unsupported",
+            "{field} rejected before JSON conversion"
+        );
+        sql.commit()?;
+        source.client.execute(
+            &format!("UPDATE transactions SET {field}=NULL WHERE transaction_id=$1"),
+            &[&id],
+        )?;
+    }
+    for (column, row_type, fields) in [
+        (
+            "inputs",
+            "transactions_inputs",
+            vec!["previous_outpoint_hash", "covenant_id"],
+        ),
+        ("outputs", "transactions_outputs", vec!["covenant_id"]),
+    ] {
+        let original = body[column][0].to_string();
+        for field in fields {
+            // Explicit pg_catalog conversion constructs only this synthetic
+            // fixture; the product query remains subject to the poison guard.
+            source.client.execute(&format!("UPDATE transactions SET {column}=ARRAY[jsonb_populate_record(NULL::{row_type},pg_catalog.to_jsonb({column}[1])||jsonb_build_object($2::text,$3::bytea))] WHERE transaction_id=$1"), &[&id,&field,&oversized])?;
+            let mut sql = source.client.build_transaction().read_only(true).start()?;
+            sql.batch_execute("SET LOCAL search_path=public,pg_catalog")?;
+            assert_eq!(
+                parent_row(&mut sql, &id).err().unwrap().to_string(),
+                "source proof parent source size unsupported",
+                "{column}.{field} rejected before JSON conversion"
+            );
+            sql.commit()?;
+            source.client.execute(&format!("UPDATE transactions SET {column}=ARRAY[jsonb_populate_record(NULL::{row_type},$2::text::jsonb)] WHERE transaction_id=$1"), &[&id,&original])?;
+        }
+    }
     source.client.execute("UPDATE transactions SET payload=decode(repeat('00',1048577),'hex') WHERE transaction_id=$1",&[&id])?;
     let mut sql = source.client.build_transaction().read_only(true).start()?;
     assert!(
@@ -544,7 +604,7 @@ fn actual_schema2_private_handler_reuses_legacy_authority_and_classifies_failure
     );
     tokio::task::block_in_place(|| source.client
         .execute("UPDATE vars SET value='23' WHERE key='schema_version'", &[]))?;
-    let mut unsupported = body;
+    let mut unsupported = body.clone();
     unsupported["version"] = 1.into();
     tokio::task::block_in_place(|| source.client.execute(
         "UPDATE protocol_indexer.canonical SET source_transaction=$1::text::jsonb",
@@ -561,6 +621,29 @@ fn actual_schema2_private_handler_reuses_legacy_authority_and_classifies_failure
         response.json::<Value>().await?,
         json!({"error":"source_proof_pending","reason":"source_version_unsupported"})
     );
+    tokio::task::block_in_place(|| source.client.execute(
+        "UPDATE protocol_indexer.canonical SET source_transaction=$1::text::jsonb",
+        &[&body.to_string()],
+    ))?;
+    // Successful SQL with a contradictory identity is an authority failure.
+    tokio::task::block_in_place(|| source.client.batch_execute("UPDATE protocol_indexer.config SET network='mainnet'"))?;
+    let response = client.post(&endpoint).bearer_auth(&secret).json(&request).send().await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.json::<Value>().await?, json!({"error":"source_authority_conflict"}));
+    tokio::task::block_in_place(|| source.client.batch_execute("UPDATE protocol_indexer.config SET network='testnet-10'; ALTER TABLE protocol_indexer.config RENAME TO config_unavailable"))?;
+    // A real PostgreSQL operational error is not relabeled as authority403.
+    let response = client.post(&endpoint).bearer_auth(&secret).json(&request).send().await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.json::<Value>().await?, json!({"error":"source_proof_operational_failure"}));
+    tokio::task::block_in_place(|| source.client.batch_execute("ALTER TABLE protocol_indexer.config_unavailable RENAME TO config"))?;
+    // A corrupt durable native record is storage failure, not foreign identity.
+    let ledger = db.open_partition("kasanova_shared_ingestion", PartitionCreateOptions::default())?;
+    let mut write = db.write_tx()?;
+    write.insert(&ledger, transaction_id(&batch.transactions[0].transaction.tx_id)?, b"not-json");
+    ensure!(write.commit()?.is_ok(), "fixture native write conflict");
+    let response = client.post(&endpoint).bearer_auth(&secret).json(&request).send().await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.json::<Value>().await?, json!({"error":"source_proof_operational_failure"}));
     let mut wrong = source.binding.clone();
     wrong["database"]["host"] = "wrong-source".into();
     std::fs::write(&path, serde_json::to_vec(&wrong)?)?;
