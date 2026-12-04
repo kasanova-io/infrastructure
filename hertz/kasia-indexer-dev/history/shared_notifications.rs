@@ -137,7 +137,7 @@ pub(super) fn notify_batch(
     notify_with_source(db, network, batch, sender, &mut Source::configured()?)
 }
 
-fn notify_with_source(
+pub(super) fn notify_with_source(
     db: &TxKeyspace,
     network: &str,
     batch: &JournalBatch,

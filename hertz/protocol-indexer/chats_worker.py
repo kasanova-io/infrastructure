@@ -20,7 +20,7 @@ import zlib
 from psycopg.types.json import Jsonb
 
 from protocol_indexer.archive import HEX64, bind_output_evidence, bind_sender_evidence, checked_receipt, input0_evidence, integer, verify_transaction_evidence
-from protocol_indexer.chats import ChatsConsumer, EvidencePending, NativeTransport, native_transaction
+from protocol_indexer.chats import ChatsConsumer, EvidencePending, NativeTransport, SourceProofRequired, native_transaction
 from protocol_indexer.cli import check_source
 from protocol_indexer.journal import connect
 
@@ -62,6 +62,7 @@ class Resolver(history.History):
     scope = "shared-chat-delivery-evidence-v1"
 
     def __init__(self, root, source, archive, network, *, history_cache=None, shared_rate_root=None):
+        self.archive_network_pending = False
         self.history_cache = Path(history_cache) if history_cache else None
         if self.history_cache is not None:
             # Check the optional source before opening or changing our own cache.
@@ -120,12 +121,17 @@ class Resolver(history.History):
             if data is None:
                 return super().request(url)
             return super().request(url, data=data)
+        except urllib.error.HTTPError as exc:
+            if (data is None and exc.code == 404 and
+                    (url.startswith(self.archive + '/transactions/') or url.startswith(self.archive + '/blocks/'))):
+                raise SourceProofRequired('archive_body_missing') from exc
+            raise
         except RuntimeError as exc:
             # Existing HTTP helper's terminal transient failure is per job.
             # Keep capacity, storage and unrelated programmer failures visible.
             if str(exc) != "request retries exhausted":
                 raise
-            raise EvidencePending("archive_request_exhausted") from exc
+            raise SourceProofRequired("archive_request_exhausted") from exc
 
     def save(self, path, value):
         self.guard_capacity()
@@ -224,6 +230,10 @@ class Resolver(history.History):
         return value
 
     def resolve(self, conn, row):
+        if self.archive_network_pending:
+            # Native source-reference validation has its own exact configured
+            # network authority. Never reuse an expired archive network claim.
+            raise SourceProofRequired('archive_network_pending')
         if not row["ever_accepted"]:
             raise EvidencePending("not_yet_accepted")
         saved = conn.execute("SELECT receipt FROM protocol_indexer.evidence WHERE transaction_id=%s",
@@ -357,6 +367,8 @@ class BoundedResolver(Resolver):
     def refresh_network(self):
         try:
             return super().refresh_network()
+        except SourceProofRequired as exc:
+            raise EvidencePending('archive_network_deferred') from exc
         except (history._chats.RatePending, BlockingIOError, TimeoutError) as exc:
             # A shared cooldown/busy rate bucket is outstanding work. Do not
             # confuse it with a network mismatch or a cache/storage failure.
@@ -372,9 +384,12 @@ class BoundedResolver(Resolver):
         signal.signal(signal.SIGALRM, expired)
         try:
             signal.setitimer(signal.ITIMER_REAL, self.request_deadline_seconds)
-            if data is None:
-                return super().request(url)
-            return super().request(url, data=data)
+            try:
+                if data is None:
+                    return super().request(url)
+                return super().request(url, data=data)
+            except (history._chats.RatePending, BlockingIOError, TimeoutError) as exc:
+                raise SourceProofRequired('archive_request_deferred') from exc
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -404,18 +419,23 @@ def consume(args, dsn, secret, stopped, resolver):
     with connect(dsn) as conn:
         consumer = ChatsConsumer(args.network, resolver.resolve, transport)
         checked = None
+        archive_checked = None
+        archive_interval = 60
         while not stopped.is_set():
             if checked is None or time.monotonic() - checked >= 60:
                 check_source(conn, args.metrics_url, args.network, args.source_binding)
+                checked = time.monotonic()
+            if archive_checked is None or time.monotonic() - archive_checked >= archive_interval:
                 try:
                     resolver.refresh_network()
                 except EvidencePending:
+                    resolver.archive_network_pending = True
+                    archive_interval = 5
                     print(json.dumps({"consumer": "native-chats-v1", "status": "archive_network_pending"}), flush=True)
-                    if args.once:
-                        raise SystemExit(2)
-                    stopped.wait(5)
-                    continue
-                checked = time.monotonic()
+                else:
+                    resolver.archive_network_pending = False
+                    archive_interval = 60
+                archive_checked = time.monotonic()
             if stopped.is_set():
                 break
             result = consumer.run_one(conn)
