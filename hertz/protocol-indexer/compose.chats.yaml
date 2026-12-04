@@ -53,7 +53,13 @@ services:
       KASANOVA_SHARED_INGEST_TOKEN: ${KASANOVA_SHARED_INGEST_TOKEN:?private bearer required}
       PROTOCOL_HISTORY_CACHE_DIRECTORY: ${PROTOCOL_HISTORY_CACHE_DIRECTORY:-}
       PROTOCOL_SHARED_RATE_DIRECTORY: ${PROTOCOL_SHARED_RATE_DIRECTORY:-}
-    command: [--network, '${PROTOCOL_NETWORK:?required}', --archive, '${PROTOCOL_ARCHIVE_URL:?configured HTTPS archive required}', --cache, /evidence, --endpoint, 'http://chats:8080/history-import']
+    command: [--network, '${PROTOCOL_NETWORK:?required}', --archive, '${PROTOCOL_ARCHIVE_URL:?configured HTTPS archive required}', --cache, /evidence, --endpoint, 'http://chats:8080/history-import', --workers, '${PROTOCOL_CHATS_WORKERS:-4}']
+    healthcheck:
+      test: [CMD, python, -m, protocol_indexer.chats_health]
+      interval: 30s
+      timeout: 10s
+      retries: 2
+      start_period: 45s
     volumes:
       - chats_evidence:/evidence
       - type: bind
