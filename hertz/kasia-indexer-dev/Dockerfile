@@ -48,6 +48,12 @@ COPY history/shared_activity_tests.rs /src/indexer/src/api/v1/shared_activity_te
 COPY history/shared_activity_schema.sql /src/indexer/src/api/v1/shared_activity_schema.sql
 COPY history/shared-activity.patch /tmp/shared-activity.patch
 RUN patch -p1 < /tmp/shared-activity.patch
+COPY history/shared_source_proof.rs /src/indexer/src/api/v1/shared_source_proof.rs
+COPY history/shared_source_rpc.rs /src/indexer/src/api/v1/shared_source_rpc.rs
+COPY history/shared_source_proof_tests.rs /src/indexer/src/api/v1/shared_source_proof_tests.rs
+COPY history/shared_source_proof_schema.sql /src/indexer/src/api/v1/shared_source_proof_schema.sql
+COPY history/shared-source-proof.patch /tmp/shared-source-proof.patch
+RUN patch -p1 < /tmp/shared-source-proof.patch
 COPY history/notification-Cargo.toml /src/indexer/Cargo.toml
 COPY history/notification-Cargo.lock /src/Cargo.lock
 RUN cargo test --locked --release --workspace

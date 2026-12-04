@@ -18,8 +18,28 @@ class EvidencePending(Exception):
     pass
 
 
+class SourceProofRequired(EvidencePending):
+    """Expected archive availability failure; native must prove its own source."""
+
+
 class DeliveryPending(Exception):
     pass
+
+
+SOURCE_PROOF_KIND = "retained-source-id-v1"
+SOURCE_PROOF_PENDING_REASONS = frozenset({"funding_source_missing", "funding_identity_mismatch", "current_body_missing",
+    "source_size_unsupported", "source_revision_pending", "node_unsynchronized", "rpc_deadline", "rpc_closure_pending",
+    "rpc_busy", "source_version_unsupported", "validation_pending"})
+
+
+def pending_reason(error):
+    # Persist only fixed operational codes, never exception bodies or URLs.
+    allowed = {"archive_request_exhausted", "archive_request_deferred", "archive_network_pending", "archive_body_missing",
+               "native_source_proof_unsupported", "native_source_proof_pending", "native_transport",
+               "native_response", "native_acknowledgement", "native_revision_ahead"}
+    allowed.update('native_source_proof_pending_' + reason for reason in SOURCE_PROOF_PENDING_REASONS)
+    reason = error.args[0] if error.args else None
+    return type(error).__name__ + (":" + reason if isinstance(reason,str) and reason in allowed else "")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -46,7 +66,28 @@ class NativeTransport:
                     raise DeliveryPending("native_response")
                 result = json.loads(data)
         except urllib.error.HTTPError as exc:
+            code = None
+            reason = None
+            if batch.get('schema_version') == 2:
+                try:
+                    body = exc.read(4097)
+                    if len(body) <= 4096:
+                        value = json.loads(body)
+                        code = value.get('error') if isinstance(value, dict) else None
+                        candidate = value.get('reason') if isinstance(value, dict) else None
+                        if isinstance(candidate,str) and candidate in SOURCE_PROOF_PENDING_REASONS:
+                            reason = candidate
+                except (OSError, ValueError):
+                    pass
             exc.close()
+            if code == 'source_authority_conflict':
+                raise ValueError('native source proof authority conflict') from exc
+            if code == 'source_proof_operational_failure':
+                raise RuntimeError('native source proof operational failure') from exc
+            if code == 'source_proof_pending':
+                raise DeliveryPending('native_source_proof_pending' + ('_' + reason if reason else '')) from exc
+            if batch.get('schema_version') == 2 and exc.code in (400, 404, 405, 422):
+                raise DeliveryPending('native_source_proof_unsupported') from exc
             raise DeliveryPending("native_transport") from exc
         except (OSError, ValueError) as exc:
             # Never log a request, secret or unbounded server error body.
@@ -58,6 +99,17 @@ class NativeTransport:
             raise DeliveryPending("native_acknowledgement")
         if result["stale"]:
             raise DeliveryPending("native_revision_ahead")
+        if batch.get('schema_version') == 2:
+            expected = {key: batch[key] for key in ('proof_kind', 'source_id', 'network', 'transactions')}
+            proof = result.get('source_proof')
+            references = proof.get('transactions') if isinstance(proof,dict) else None
+            typed_reference = (isinstance(references,list) and len(references) == 1
+                and isinstance(references[0],dict) and set(references[0]) == {'revision','tx_id'}
+                and type(references[0].get('revision')) is int and isinstance(references[0].get('tx_id'),str))
+            if not typed_reference or proof != expected:
+                # A legacy receiver or generic count-only response cannot ACK
+                # a source reference it did not independently resolve.
+                raise DeliveryPending('native_source_proof_unsupported')
         return result
 
     def notify(self, batch):
@@ -136,14 +188,22 @@ class ChatsConsumer:
                                (job["transaction_id"],)).fetchone()
             revision = row["revision"]
             try:
-                transaction = self.resolve(conn, row)
-                batch = {"schema_version": 1, "source_id": config["source_id"], "network": self.network,
-                         "transactions": [{"revision": revision, "transaction": transaction}]}
+                try:
+                    transaction = self.resolve(conn, row)
+                    batch = {"schema_version": 1, "source_id": config["source_id"], "network": self.network,
+                             "transactions": [{"revision": revision, "transaction": transaction}]}
+                except SourceProofRequired:
+                    # Metadata only: native rereads the bound source and proves
+                    # inclusion/output identity. No archive-shaped receipt or
+                    # caller-supplied sender/amount is passed or stored.
+                    batch = {"schema_version": 2, "proof_kind": SOURCE_PROOF_KIND,
+                             "source_id": config["source_id"], "network": self.network,
+                             "transactions": [{"revision": revision, "tx_id": row['transaction_id'].hex()}]}
                 self.transport.send(batch)
             except (EvidencePending, DeliveryPending) as exc:
                 conn.execute("""UPDATE protocol_indexer.consumer_jobs SET available_at=clock_timestamp()+%s,
                     last_error=%s WHERE consumer=%s AND transaction_id=%s""",
-                    (timedelta(seconds=5), type(exc).__name__, CONSUMER, job["transaction_id"]))
+                    (timedelta(seconds=5), pending_reason(exc), CONSUMER, job["transaction_id"]))
                 return "deferred"
             # Native notification admission owns its own source SQL fence.
             # Do not take our canonical acknowledgement lock across HTTP: a

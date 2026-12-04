@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import gzip
 import importlib.util
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import signal
@@ -19,7 +20,7 @@ import zlib
 from psycopg.types.json import Jsonb
 
 from protocol_indexer.archive import HEX64, bind_output_evidence, bind_sender_evidence, checked_receipt, input0_evidence, integer, verify_transaction_evidence
-from protocol_indexer.chats import ChatsConsumer, EvidencePending, NativeTransport, native_transaction
+from protocol_indexer.chats import ChatsConsumer, EvidencePending, NativeTransport, SourceProofRequired, native_transaction
 from protocol_indexer.cli import check_source
 from protocol_indexer.journal import connect
 
@@ -61,6 +62,7 @@ class Resolver(history.History):
     scope = "shared-chat-delivery-evidence-v1"
 
     def __init__(self, root, source, archive, network, *, history_cache=None, shared_rate_root=None):
+        self.archive_network_pending = False
         self.history_cache = Path(history_cache) if history_cache else None
         if self.history_cache is not None:
             # Check the optional source before opening or changing our own cache.
@@ -119,12 +121,17 @@ class Resolver(history.History):
             if data is None:
                 return super().request(url)
             return super().request(url, data=data)
+        except urllib.error.HTTPError as exc:
+            if (data is None and exc.code == 404 and
+                    (url.startswith(self.archive + '/transactions/') or url.startswith(self.archive + '/blocks/'))):
+                raise SourceProofRequired('archive_body_missing') from exc
+            raise
         except RuntimeError as exc:
             # Existing HTTP helper's terminal transient failure is per job.
             # Keep capacity, storage and unrelated programmer failures visible.
             if str(exc) != "request retries exhausted":
                 raise
-            raise EvidencePending("archive_request_exhausted") from exc
+            raise SourceProofRequired("archive_request_exhausted") from exc
 
     def save(self, path, value):
         self.guard_capacity()
@@ -223,6 +230,10 @@ class Resolver(history.History):
         return value
 
     def resolve(self, conn, row):
+        if self.archive_network_pending:
+            # Native source-reference validation has its own exact configured
+            # network authority. Never reuse an expired archive network claim.
+            raise SourceProofRequired('archive_network_pending')
         if not row["ever_accepted"]:
             raise EvidencePending("not_yet_accepted")
         saved = conn.execute("SELECT receipt FROM protocol_indexer.evidence WHERE transaction_id=%s",
@@ -346,6 +357,131 @@ class Resolver(history.History):
             (row["transaction_id"], Jsonb(receipt)))
 
 
+class BoundedResolver(Resolver):
+    # Reuse the importer policy. A slow archive or shared cooldown must yield
+    # its durable job instead of monopolizing a live delivery worker.
+    request_max_wait = 2
+    request_options = {'attempts': 1, 'timeout': 10, 'max_wait': 2, 'rate_all_hosts': True, 'max_bytes': 8 * 1024**2}
+    request_deadline_seconds = 12
+
+    def refresh_network(self):
+        try:
+            return super().refresh_network()
+        except SourceProofRequired as exc:
+            raise EvidencePending('archive_network_deferred') from exc
+        except (history._chats.RatePending, BlockingIOError, TimeoutError) as exc:
+            # A shared cooldown/busy rate bucket is outstanding work. Do not
+            # confuse it with a network mismatch or a cache/storage failure.
+            raise EvidencePending('archive_network_deferred') from exc
+
+    def request(self, url, *, data=None):
+        # Socket timeouts do not bound a slow stream or a redirect chain. This
+        # standalone POSIX worker owns its alarm; expiry unwinds the whole read.
+        if threading.current_thread() is not threading.main_thread() or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+            raise RuntimeError('archive worker requires an exclusive request deadline')
+        previous = signal.getsignal(signal.SIGALRM)
+        def expired(*_): raise TimeoutError('archive request deadline')
+        signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, self.request_deadline_seconds)
+            try:
+                if data is None:
+                    return super().request(url)
+                return super().request(url, data=data)
+            except (history._chats.RatePending, BlockingIOError, TimeoutError) as exc:
+                raise SourceProofRequired('archive_request_deferred') from exc
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+class StopEvent:
+    """Signal handlers only set a local flag, never acquire an Event's lock."""
+    def __init__(self, shared):
+        self.shared = shared
+        self.requested = False
+
+    def request(self, *_):
+        self.requested = True
+
+    def is_set(self):
+        return self.requested or self.shared.is_set()
+
+    def wait(self, timeout):
+        return self.is_set() or self.shared.wait(timeout)
+
+    def set(self):
+        self.shared.set()
+
+
+def consume(args, dsn, secret, stopped, resolver):
+    transport = NativeTransport(args.endpoint, secret)
+    with connect(dsn) as conn:
+        consumer = ChatsConsumer(args.network, resolver.resolve, transport)
+        checked = None
+        archive_checked = None
+        archive_interval = 60
+        while not stopped.is_set():
+            if checked is None or time.monotonic() - checked >= 60:
+                check_source(conn, args.metrics_url, args.network, args.source_binding)
+                checked = time.monotonic()
+            if archive_checked is None or time.monotonic() - archive_checked >= archive_interval:
+                try:
+                    resolver.refresh_network()
+                except EvidencePending:
+                    resolver.archive_network_pending = True
+                    archive_interval = 5
+                    print(json.dumps({"consumer": "native-chats-v1", "status": "archive_network_pending"}), flush=True)
+                else:
+                    resolver.archive_network_pending = False
+                    archive_interval = 60
+                archive_checked = time.monotonic()
+            if stopped.is_set():
+                break
+            result = consumer.run_one(conn)
+            if result:
+                print(json.dumps({"consumer": "native-chats-v1", "status": result}), flush=True)
+            if args.once:
+                break
+            if result is None:
+                stopped.wait(0.25)
+
+
+def pooled_worker(args, dsn, secret, stopped):
+    # Every process owns its SQL connection, SQLite handle and deadline alarm.
+    # Immutable receipts and the file-locked provider rate bucket stay shared.
+    signal.signal(signal.SIGTERM, stopped.request)
+    signal.signal(signal.SIGINT, stopped.request)
+    resolver = open_worker_resolver(BoundedResolver, args, stopped)
+    if resolver is not None:
+        try:
+            consume(args, dsn, secret, stopped, resolver)
+        finally:
+            resolver.db.close()
+
+
+def supervise(children, stopped):
+    failed = False
+    try:
+        while not stopped.is_set():
+            if any(child.exitcode is not None for child in children):
+                failed = True
+                break
+            stopped.wait(0.25)
+    finally:
+        stopped.set()
+        deadline = time.monotonic() + 35
+        for child in children:
+            child.join(max(0, deadline - time.monotonic()))
+        for child in children:
+            if child.is_alive():
+                child.kill()
+                child.join()
+        failed = failed or any(child.exitcode != 0 for child in children)
+    if failed:
+        raise RuntimeError('Chats delivery worker exited')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network", required=True)
@@ -359,7 +495,10 @@ def main():
     parser.add_argument("--metrics-url", default=os.environ.get("SIMPLY_METRICS_URL", "http://indexer:8501/api/metrics"))
     parser.add_argument("--source-binding", default=os.environ.get("PROTOCOL_SOURCE_BINDING_FILE", "/run/protocol-indexer/source-binding.json"))
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
     args = parser.parse_args()
+    if args.once and args.workers != 1:
+        parser.error('--once requires one worker')
     parsed = urllib.parse.urlsplit(args.archive)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         parser.error("explicit HTTPS archive origin required")
@@ -367,15 +506,13 @@ def main():
     if not dsn:
         parser.error("PROTOCOL_DATABASE_URL required")
     os.umask(0o077)
-    transport = NativeTransport(args.endpoint, secret)
-    stopped = threading.Event()
-
-    def stop(*_):
-        stopped.set()
-
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    resolver = open_worker_resolver(Resolver, args, stopped)
+    # Validate endpoint and secret before creating children or opening SQL.
+    NativeTransport(args.endpoint, secret)
+    context = multiprocessing.get_context('fork') if args.workers > 1 else None
+    stopped = StopEvent(context.Event() if context is not None else threading.Event())
+    signal.signal(signal.SIGINT, stopped.request)
+    signal.signal(signal.SIGTERM, stopped.request)
+    resolver = open_worker_resolver(BoundedResolver, args, stopped)
     if resolver is None:
         return
     try:
@@ -384,32 +521,26 @@ def main():
         import fcntl
         with (args.cache / "connector.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with connect(dsn) as conn:
-                consumer = ChatsConsumer(args.network, resolver.resolve, transport)
-                checked = None
-                while not stopped.is_set():
-                    if checked is None or time.monotonic() - checked >= 60:
-                        check_source(conn, args.metrics_url, args.network, args.source_binding)
-                        try:
-                            resolver.refresh_network()
-                        except EvidencePending:
-                            print(json.dumps({"consumer": "native-chats-v1", "status": "archive_network_pending"}), flush=True)
-                            if args.once:
-                                raise SystemExit(2)
-                            stopped.wait(5)
-                            continue
-                        checked = time.monotonic()
-                    if stopped.is_set():
-                        break
-                    result = consumer.run_one(conn)
-                    if result:
-                        print(json.dumps({"consumer": "native-chats-v1", "status": result}), flush=True)
-                    if args.once:
-                        break
-                    if result is None:
-                        stopped.wait(0.25)
+            if context is None:
+                consume(args, dsn, secret, stopped, resolver)
+            else:
+                # No open database connection crosses fork. The initialized
+                # inventory/profile remains the same and retains old receipts.
+                resolver.db.close()
+                resolver = None
+                children = []
+                try:
+                    for _ in range(args.workers):
+                        child = context.Process(target=pooled_worker, args=(args, dsn, secret, stopped))
+                        child.start()
+                        children.append(child)
+                finally:
+                    if len(children) != args.workers:
+                        stopped.set()
+                    supervise(children, stopped)
     finally:
-        resolver.db.close()
+        if resolver is not None:
+            resolver.db.close()
 
 
 if __name__ == "__main__":

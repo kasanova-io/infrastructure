@@ -13,8 +13,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import signal
-import threading
 import time
 import urllib.parse
 
@@ -31,37 +29,8 @@ spec.loader.exec_module(worker)
 Resolver = worker.Resolver
 
 
-class ImportResolver(Resolver):
-    # A current-acceptance read occurs under the source's VCP fence. Never let
-    # legacy HTTP retries or shared cooldown waits hold live source locks.
-    request_max_wait = 2
-    request_options = {'attempts': 1, 'timeout': 10, 'max_wait': 2, 'rate_all_hosts': True, 'max_bytes': 8 * 1024**2}
-    request_deadline_seconds = 12
-
-    def refresh_network(self):
-        try:
-            return super().refresh_network()
-        except (worker.history._chats.RatePending, BlockingIOError, TimeoutError) as exc:
-            # A shared cooldown/busy rate bucket is outstanding work. Do not
-            # confuse it with a network mismatch or a cache/storage failure.
-            raise EvidencePending('archive_network_deferred') from exc
-
-    def request(self, url, *, data=None):
-        # Socket timeouts do not bound a slow stream or a redirect chain. This
-        # standalone POSIX worker owns its alarm; expiry unwinds the whole read.
-        if threading.current_thread() is not threading.main_thread() or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
-            raise RuntimeError('archive importer requires an exclusive request deadline')
-        previous = signal.getsignal(signal.SIGALRM)
-        def expired(*_): raise TimeoutError('archive request deadline')
-        signal.signal(signal.SIGALRM, expired)
-        try:
-            signal.setitimer(signal.ITIMER_REAL, self.request_deadline_seconds)
-            if data is None:
-                return super().request(url)
-            return super().request(url, data=data)
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+class ImportResolver(worker.BoundedResolver):
+    pass
 
 
 def current_observation(resolver, receipt):
