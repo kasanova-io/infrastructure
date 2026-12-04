@@ -292,10 +292,10 @@ impl Activity {
         // the native factory and precise per-device dispatcher for real hits.
         // Mark only new work, but delete the complete locked batch so already
         // handled wakeups are acknowledged without rewriting their source row.
-        // Locked ctids bound the update to this batch, avoiding a full scan of
-        // sparse unhandled state. The quiet row locks keep these ctids stable.
+        // Guard on the locked quiet state, then probe only this batch's primary
+        // keys. A ctid projected before locking may become stale during EPQ.
         let quiet = sql.execute("WITH quiet AS MATERIALIZED (
-            SELECT p.transaction_id,s.ctid AS activity_ctid,s.handled AS activity_handled
+            SELECT p.transaction_id,s.handled AS activity_handled
             FROM protocol_indexer.activity_pending p
             JOIN public.transactions t USING(transaction_id)
             JOIN protocol_indexer.activity_transactions s USING(transaction_id)
@@ -306,7 +306,7 @@ impl Activity {
             ORDER BY p.available_at,p.transaction_id LIMIT 5000
             FOR UPDATE OF p,s SKIP LOCKED FOR SHARE OF t SKIP LOCKED),
             marked AS (UPDATE protocol_indexer.activity_transactions s SET handled=true
-                WHERE s.ctid=ANY(ARRAY(SELECT activity_ctid FROM quiet WHERE NOT activity_handled))
+                WHERE s.transaction_id=ANY(ARRAY(SELECT transaction_id FROM quiet WHERE NOT activity_handled))
                 RETURNING s.transaction_id)
             DELETE FROM protocol_indexer.activity_pending p USING quiet q WHERE p.transaction_id=q.transaction_id",
             &[&epoch,&addresses])?;

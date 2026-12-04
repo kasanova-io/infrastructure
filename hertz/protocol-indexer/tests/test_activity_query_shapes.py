@@ -69,14 +69,19 @@ class ActivityQueryShapeTests(PostgresHarness):
                  and "Scan" in n["Node Type"]]
         self.assertTrue(scans, "actual statement must inspect activity state")
         for scan in scans:
-            self.assertTrue(scan.get("Index Cond") or scan.get("TID Cond"),
+            bounded = scan.get("Index Cond") or scan.get("TID Cond")
+            if scan["Node Type"] == "Bitmap Heap Scan":
+                bounded = scan.get("Recheck Cond") and any(
+                    child["Node Type"] == "Bitmap Index Scan" and child.get("Index Cond")
+                    for child in plan_nodes(scan))
+            self.assertTrue(bounded,
                             "activity state access is unbounded: " + json.dumps(scan, sort_keys=True))
 
     def test_retention_sparse_state_uses_keyed_state_lookup(self):
         self.sparse_state()
         self.assert_keyed_state_access(self.explain("retention", retention_sql(), (3000, 10000)))
 
-    def test_native_sparse_state_updates_only_locked_batch_locations(self):
+    def test_native_sparse_state_updates_only_locked_batch_keys(self):
         self.sparse_state()
         for size in (2, 64):
             with self.subTest(address_count=size):
@@ -121,6 +126,78 @@ class ActivityQueryShapeTests(PostgresHarness):
             task.result(timeout=3)
         self.assertEqual(self.scalar("SELECT count(*) FROM protocol_indexer.activity_pending WHERE transaction_id=%s", (txid,)), 1)
         self.assertEqual(self.ack(), 1)
+
+    def epq_change_before_quiet_lock(self, change):
+        txid = self.txid()
+        self.body(txid, None)
+        if change == "reopen_watched":
+            self.db.execute("UPDATE public.transactions SET outputs=ARRAY[ROW(0,1,NULL,'kaspatest:watched',NULL,NULL)::transactions_outputs] WHERE transaction_id=%s", (txid,))
+            self.db.execute("UPDATE protocol_indexer.activity_transactions SET handled=true WHERE transaction_id=%s", (txid,))
+        before = self.db.execute("SELECT ctid::text,xmin::text FROM protocol_indexer.activity_transactions WHERE transaction_id=%s", (txid,)).fetchone()
+
+        # Deterministic fault injection: a 1:1 view pauses the owning statement
+        # after its snapshot is established, before the outer quiet row locks.
+        # The actual activity heap, production SQL and its LockRows are intact.
+        # No production helper/predicate or scheduling sleep is substituted.
+        self.db.execute("ALTER TABLE public.transactions RENAME TO fixture_transactions")
+        self.db.execute("""CREATE FUNCTION protocol_indexer.fixture_quiet_pause(bytea)
+            RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(736124,938); RETURN true; END $$""")
+        self.db.execute("""CREATE VIEW public.transactions WITH(security_barrier=true) AS
+            SELECT transaction_id,block_time,outputs FROM public.fixture_transactions
+            WHERE protocol_indexer.fixture_quiet_pause(transaction_id)""")
+        with connect(self.db.info.dsn) as gate, connect(self.db.info.dsn) as worker, connect(self.db.info.dsn) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+            gate.execute("SELECT pg_advisory_lock(736124,938)")
+            task = pool.submit(self.ack, worker, addresses=["kaspatest:watched", "watched"])
+            try:
+                deadline = time.monotonic() + 3
+                while gate.info.backend_pid not in self.scalar("SELECT pg_blocking_pids(%s)", (worker.info.backend_pid,)):
+                    self.assertFalse(task.done(), "quiet statement did not reach the snapshot gate")
+                    self.assertLess(time.monotonic(), deadline, "expected snapshot gate was not observed")
+                    time.sleep(0.01)
+                writer.execute("SET lock_timeout='500ms'")
+                writer.execute("UPDATE protocol_indexer.activity_transactions SET handled=%s WHERE transaction_id=%s",
+                               (change == "handled", txid))
+                changed = self.db.execute("SELECT ctid::text,xmin::text FROM protocol_indexer.activity_transactions WHERE transaction_id=%s", (txid,)).fetchone()
+                self.assertNotEqual(before, changed, "concurrent commit must create a new activity tuple")
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(736124,938)")
+            acknowledged = task.result(timeout=3)
+        after = self.db.execute("SELECT ctid::text,xmin::text,handled FROM protocol_indexer.activity_transactions WHERE transaction_id=%s", (txid,)).fetchone()
+        pending = self.scalar("SELECT count(*) FROM protocol_indexer.activity_pending")
+        destination = os.environ.get("PROTOCOL_TEST_PLAN_DIR")
+        if destination:
+            Path(destination).mkdir(parents=True, exist_ok=True)
+            (Path(destination) / ("epq-" + change + ".json")).write_text(json.dumps({
+                "snapshot_gate_blocker_observed": True, "concurrent_writer_committed_before_gate_release": True,
+                "before": before, "concurrent_commit": changed, "after_ack": after,
+                "acknowledged": acknowledged, "pending": pending,
+                "fixture": "actual source SQL; local1:1 raw-body view pauses before quiet LockRows; activity heap unchanged"
+            }, indent=2) + "\n")
+        if change == "refresh_unhandled":
+            self.assertEqual(acknowledged, 1)
+            self.assertTrue(after["handled"], "EPQ must capture the current ctid before acknowledging")
+            self.assertNotEqual(after["ctid"], changed["ctid"])
+        elif change == "handled":
+            self.assertEqual(acknowledged, 1)
+            self.assertTrue(after["handled"])
+            self.assertEqual({key: after[key] for key in changed}, changed,
+                             "already-handled EPQ tuple must not be rewritten")
+        else:
+            self.assertEqual(acknowledged, 0)
+            self.assertFalse(after["handled"])
+            self.assertEqual({key: after[key] for key in changed}, changed,
+                             "reopened watched work must fail quiet eligibility after EPQ")
+        self.assertEqual(pending, 1 if change == "reopen_watched" else 0)
+
+    def test_native_epq_refreshes_ctid_before_acknowledging_unhandled_work(self):
+        self.epq_change_before_quiet_lock("refresh_unhandled")
+
+    def test_native_epq_does_not_rewrite_concurrently_handled_work(self):
+        self.epq_change_before_quiet_lock("handled")
+
+    def test_native_epq_preserves_concurrently_reopened_watched_work(self):
+        self.epq_change_before_quiet_lock("reopen_watched")
 
     def test_native_protected_prefix_does_not_starve_quiet_tail_or_ignore_epoch(self):
         # More protected rows than the batch limit catch an unsafe pre-limit
