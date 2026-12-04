@@ -59,7 +59,7 @@ fn same_body(left: &HistoryTx, right: &HistoryTx) -> bool {
     left == right
 }
 
-fn exact_network(network: &str) -> bool {
+pub(super) fn exact_network(network: &str) -> bool {
     NetworkId::from_str(network).is_ok_and(|id| {
         matches!(
             id.network_type(),
@@ -68,13 +68,13 @@ fn exact_network(network: &str) -> bool {
     })
 }
 
-fn network_matches(configured_type: &str, full_network: &str) -> bool {
+pub(super) fn network_matches(configured_type: &str, full_network: &str) -> bool {
     exact_network(full_network)
         && (configured_type == full_network
             || (configured_type == "testnet" && full_network.starts_with("testnet-")))
 }
 
-fn journal_id(value: &str) -> bool {
+pub(super) fn journal_id(value: &str) -> bool {
     value.len() == 36
         && value != "00000000-0000-0000-0000-000000000000"
         && value.bytes().enumerate().all(|(i, b)| {
@@ -86,7 +86,7 @@ fn journal_id(value: &str) -> bool {
         })
 }
 
-fn authorized(headers: &HeaderMap, secret: &str) -> bool {
+pub(super) fn authorized(headers: &HeaderMap, secret: &str) -> bool {
     if secret.len() < 32 {
         return false;
     }
@@ -303,7 +303,7 @@ fn decode_fixed<const N: usize>(value: &str) -> Result<[u8; N]> {
     Ok(result)
 }
 
-fn native_chat_payload(value: &str) -> bool {
+pub(super) fn native_chat_payload(value: &str) -> bool {
     if value.len() % 2 != 0 {
         return false;
     }

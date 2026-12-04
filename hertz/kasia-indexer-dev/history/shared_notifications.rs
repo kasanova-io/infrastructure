@@ -137,7 +137,7 @@ pub(super) fn notify_batch(
     notify_with_source(db, network, batch, sender, &mut Source::configured()?)
 }
 
-fn notify_with_source(
+pub(super) fn notify_with_source(
     db: &TxKeyspace,
     network: &str,
     batch: &JournalBatch,
@@ -174,6 +174,16 @@ fn notify_with_source(
 }
 
 /// Validate the configured SQL instance before using any notification data.
+#[derive(Debug)]
+pub(super) struct SourceIdentityConflict;
+
+impl std::fmt::Display for SourceIdentityConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("notification SQL identity differs from bound source")
+    }
+}
+impl std::error::Error for SourceIdentityConflict {}
+
 pub(super) fn source_identity(
     sql: &mut postgres::Transaction<'_>, binding: &serde_json::Value, network: &str,
 ) -> Result<String> {
@@ -181,13 +191,14 @@ pub(super) fn source_identity(
         system_identifier::text,(SELECT oid::bigint FROM pg_database WHERE datname=current_database()),current_database()
         FROM protocol_indexer.config c CROSS JOIN pg_control_system()", &[])?;
     let expected = &binding["database"];
-    ensure!(binding["schema_version"] == 1 && binding["network"].as_str() == Some(network)
+    if !(binding["schema_version"] == 1 && binding["network"].as_str() == Some(network)
         && identity.get::<_, String>(0) == network
         && Some(identity.get::<_, String>(2).as_str()) == binding["source_revision"].as_str()
         && Some(identity.get::<_, String>(3).as_str()) == expected["system_identifier"].as_str()
         && Some(identity.get::<_, i64>(4)) == expected["oid"].as_i64()
-        && Some(identity.get::<_, String>(5).as_str()) == expected["name"].as_str(),
-        "notification SQL identity differs from bound source");
+        && Some(identity.get::<_, String>(5).as_str()) == expected["name"].as_str()) {
+        return Err(SourceIdentityConflict.into());
+    }
     Ok(identity.get(1))
 }
 
