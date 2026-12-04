@@ -23,6 +23,11 @@ class Transport:
         self.notify_callback = None
 
     def send(self, batch):
+        if batch.get('schema_version') == 2:
+            # This fixture models the existing schema1 receiver. A new source
+            # reference needs an independently qualified native implementation,
+            # not the count-only acknowledgement used by these legacy tests.
+            raise DeliveryPending('native_source_proof_unsupported')
         self.batches.append(batch)
         if self.callback:
             self.callback(batch)

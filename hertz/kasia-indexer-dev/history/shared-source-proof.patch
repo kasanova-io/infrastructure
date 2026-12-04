@@ -1,0 +1,23 @@
+--- a/indexer/src/api/v1.rs
++++ b/indexer/src/api/v1.rs
+@@ -41,0 +42,2 @@
++pub mod shared_source_proof;
++pub mod shared_source_rpc;
+@@ -96,0 +99,4 @@
++    pub fn with_shared_source_rpc(mut self, rpc: kaspa_wrpc_client::KaspaRpcClient) -> Self {
++        self.export_api.source_rpc = Some(rpc);
++        self
++    }
+--- a/indexer/src/api/v1/export.rs
++++ b/indexer/src/api/v1/export.rs
+@@ -41,0 +42,2 @@
++    pub(super) source_rpc: Option<kaspa_wrpc_client::KaspaRpcClient>,
++    pub(super) source_proof_rpc: super::shared_source_rpc::ProofRpc,
+@@ -49,0 +52,2 @@
++            source_rpc: None,
++            source_proof_rpc: super::shared_source_rpc::ProofRpc::default(),
+--- a/indexer/src/main.rs
++++ b/indexer/src/main.rs
+@@ -447 +447 @@
+-    ).with_shared_push(push_tx.clone());
++    ).with_shared_push(push_tx.clone()).with_shared_source_rpc(context.rpc_client.clone());

@@ -85,6 +85,30 @@ class EvidenceWorkerTests(unittest.TestCase):
 
 
 class BoundedRefreshTests(unittest.TestCase):
+    def test_live_source_profile_gate_stays_hard_during_archive_outage(self):
+        args = SimpleNamespace(endpoint='http://native/history-import',
+            metrics_url='http://source/api/metrics', network='testnet-10',
+            source_binding='/private/fixture-binding.json', once=False)
+        resolver = Mock()
+        resolver.refresh_network.side_effect = EvidencePending('archive_request_exhausted')
+        stopped = Mock()
+        stopped.is_set.return_value = False
+        now = [0]
+        stopped.wait.side_effect = lambda seconds: now.__setitem__(0, 65)
+        consumer = Mock()
+        consumer.run_one.return_value = None
+        with patch.object(chats_worker, 'connect', return_value=contextlib.nullcontext(Mock())), \
+             patch.object(chats_worker, 'NativeTransport'), \
+             patch.object(chats_worker, 'ChatsConsumer', return_value=consumer), \
+             patch.object(chats_worker, 'check_source', side_effect=[None, ValueError('source profile changed')]) as gate, \
+             patch.object(chats_worker.time, 'monotonic', side_effect=lambda:now[0]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, 'source profile changed'):
+                chats_worker.consume(args, 'fixture', 'fixture', stopped, resolver)
+        self.assertEqual(gate.call_count, 2)
+        self.assertEqual(consumer.run_one.call_count, 1)
+        self.assertTrue(resolver.archive_network_pending)
+
     def test_busy_history_cache_at_startup_and_during_lookup(self):
         with tempfile.TemporaryDirectory() as root:
             shared = Path(root) / 'history'
@@ -151,19 +175,26 @@ class BoundedRefreshTests(unittest.TestCase):
                 if resolver.refresh_network.call_count == 3:
                     stop()
             resolver.refresh_network.side_effect = refresh
-            ticks = iter([0, 61, 62])
+            now = [0]
+            source_checks = []
+            pending_states = []
+            def consume(*_):
+                pending_states.append(resolver.archive_network_pending)
+                now[0] = 5 if len(pending_states) == 1 else 65
+                return None
             with patch.object(sys, 'argv', args), patch.dict(os.environ, {'PROTOCOL_DATABASE_URL':'unused'}), \
                  patch.object(chats_worker, 'open_worker_resolver', return_value=resolver), \
-                 patch.object(chats_worker, 'NativeTransport'), patch.object(chats_worker, 'check_source') as source, \
+                 patch.object(chats_worker, 'NativeTransport'), patch.object(chats_worker, 'check_source', side_effect=lambda *_:source_checks.append(now[0])), \
                  patch.object(chats_worker, 'connect', return_value=contextlib.nullcontext(Mock())), \
                  patch.object(chats_worker, 'ChatsConsumer', return_value=consumer), \
                  patch.object(signal, 'signal', side_effect=lambda sig, fn: handlers.update({sig:fn})), \
                  patch.object(chats_worker.threading.Event, 'wait', return_value=False), \
-                 patch.object(chats_worker.time, 'monotonic', side_effect=lambda:next(ticks)):
-                consumer.run_one.return_value = None
+                 patch.object(chats_worker.time, 'monotonic', side_effect=lambda:now[0]):
+                consumer.run_one.side_effect = consume
                 chats_worker.main()
-            self.assertEqual(source.call_count, 3)
-            self.assertEqual(consumer.run_one.call_count, 1)
+            self.assertEqual(source_checks, [0, 65])
+            self.assertEqual(consumer.run_one.call_count, 2)
+            self.assertEqual(pending_states, [True, False])
 
     def test_locked_shared_inventory_defers_then_revalidates_before_http(self):
         for resolver_type in (import_archive.Resolver, import_archive.ImportResolver):

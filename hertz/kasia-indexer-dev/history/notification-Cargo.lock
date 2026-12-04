@@ -1585,6 +1585,7 @@ name = "indexer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64",
  "dotenv",
@@ -1614,6 +1615,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tower-http",
  "tracing",
  "tracing-appender",

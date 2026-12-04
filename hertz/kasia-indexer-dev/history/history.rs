@@ -85,6 +85,7 @@ pub(super) fn configured_prefix(value: &str) -> Result<Prefix> {
 pub enum ImportRequest {
     Legacy(Vec<HistoryTx>),
     Journal(super::shared_ingestion::JournalBatch),
+    Source(super::shared_source_proof::SourceBatch),
 }
 
 pub async fn import_history(
@@ -92,6 +93,9 @@ pub async fn import_history(
     headers: axum::http::HeaderMap,
     Json(request): Json<ImportRequest>,
 ) -> impl IntoResponse {
+    if let ImportRequest::Source(batch) = request {
+        return super::shared_source_proof::import_source(state, headers, batch).await;
+    }
     if let ImportRequest::Journal(batch) = request {
         return super::shared_ingestion::import_journal(state, headers, batch).await;
     }
