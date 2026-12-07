@@ -234,13 +234,15 @@ def prune_source(conn, before_ms, limit=10000):
         raise ValueError("prune batch size must be 1..100000")
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(736124, 2)")
+        # The unique-id scalar lookup preserves absent/handled eligibility
+        # without materializing the entire sparse unhandled partial index.
         ids = [r["transaction_id"] for r in conn.execute("""
             SELECT t.transaction_id FROM public.transactions t
             WHERE t.block_time < %s
               AND NOT EXISTS (SELECT 1 FROM protocol_indexer.pending p WHERE p.transaction_id = t.transaction_id)
               AND NOT EXISTS (SELECT 1 FROM protocol_indexer.activity_pending p WHERE p.transaction_id = t.transaction_id)
-              AND NOT EXISTS (SELECT 1 FROM protocol_indexer.activity_transactions s
-                              WHERE s.transaction_id = t.transaction_id AND NOT s.handled)
+              AND NOT COALESCE((SELECT NOT s.handled FROM protocol_indexer.activity_transactions s
+                                WHERE s.transaction_id = t.transaction_id), false)
               AND (NOT protocol_indexer.is_candidate(t.payload)
                    OR EXISTS (SELECT 1 FROM protocol_indexer.canonical c WHERE c.transaction_id = t.transaction_id))
             ORDER BY t.block_time LIMIT %s FOR UPDATE OF t SKIP LOCKED
