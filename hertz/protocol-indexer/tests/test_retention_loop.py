@@ -53,3 +53,19 @@ class RetentionProcessTests(unittest.TestCase):
                             child.kill()
                             child.wait()
                 self.assertLess(time.monotonic() - started, 5)
+
+
+class RetentionComposeTests(unittest.TestCase):
+    def test_compose_throughput_knobs_default_to_the_loop_defaults(self):
+        import re
+        text = (Path(__file__).parents[1] / 'compose.retention.yaml').read_text()
+        command = text.split('command: [', 1)[1].split(']', 1)[0]
+        found = {flag: (var, default) for flag, var, default
+                 in re.findall(r"--([a-z-]+), '\$\{(\w+):-(\d+)\}'", command)}
+        self.assertEqual(found, {'retention-hours': ('PROTOCOL_RAW_RETENTION_HOURS', '24'),
+                                 'interval-seconds': ('PROTOCOL_RETENTION_INTERVAL_SECONDS', '300'),
+                                 'max-batches': ('PROTOCOL_RETENTION_MAX_BATCHES', '12')})
+        with patch.object(sys, 'argv', ['retention_loop.py', '--network', 'testnet-10', '--once']), \
+                patch.object(loop, 'run_pass', side_effect=loop.Stopped) as run:
+            loop.main()
+        self.assertEqual(run.call_args.args[1:3], (24, 12))
