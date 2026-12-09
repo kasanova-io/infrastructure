@@ -293,6 +293,15 @@ canonical SDK ID; omitted nonzero commitments still fail. A null compute budget
 is normalized only for transaction version0. Version1+ must supply it because
 the SDK excludes compute budget from transaction IDs. Version, output amounts
 and outpoint indexes retain their strict validation.
+A null sigOpCount becomes zero for every version: the archive encodes a real
+zero (for example a v0 P2SH spend) as null, and v0 IDs exclude it. The author
+signature path still requires the canonical `sig_op_count`.
+
+The public archive also reports nonzero input sequences as null (v1 covenant
+spends), so such a funding body can never be SDK-bound. When a present funding
+proof is rejected, a one-input v0 broadcast is attributed through the same
+verified author signature used for pruned parents; other shapes keep the
+fingerprinted rejection.
 
 Missing room proof rolls back projection and durably admits the existing bounded
 proof worker as `parsed_room_sender_pending:<revision>`. An SDK-rejected stored

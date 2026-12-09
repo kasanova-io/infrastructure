@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from protocol_indexer.archive import bind_output_evidence, bind_sender_evidence, checked_receipt, input0_evidence, verify_archive
 from protocol_indexer.backfill import source_body
 from protocol_indexer.chats import EvidencePending
-from protocol_indexer.evidence import CONSUMER, EvidenceConsumer
+from protocol_indexer.evidence import CONSUMER, EvidenceConsumer, ReproducedRejection
 from protocol_indexer.journal import BackfillAdapter, capture_one, connect
 from protocol_indexer.routing import Family
 from test_archive import evidence, INFO, TX
@@ -223,6 +223,54 @@ class EvidenceTests(PostgresHarness):
         self.db.execute('UPDATE protocol_indexer.consumer_jobs SET available_at=clock_timestamp() WHERE consumer=%s', (CONSUMER,))
         self.assertEqual(consumer.run_one(self.db), 'deferred')
         self.assertEqual(self.jobs(), 1)
+
+    def test_reproduced_rejection_backs_off_without_waking_native(self):
+        txid = self.ingest(b'kchat:1:bcast:en:room')
+        fingerprint = 'cd' * 32
+        self.db.execute("UPDATE protocol_indexer.consumer_jobs SET last_error=%s,available_at=clock_timestamp()+interval '1 day' WHERE consumer='native-social-v1'",
+                        ('parsed_room_sender_pending:1:' + fingerprint,))
+        def resolve_sender(conn, row, fp):
+            self.assertEqual(fp, fingerprint)
+            raise ReproducedRejection('archive_reproduced_rejected_proof')
+        consumer = self.consumer(lambda *_: self.fail('room cannot use output-only proof'))
+        consumer.resolve_sender = resolve_sender
+        self.assertEqual(consumer.run_one(self.db), 'reproduced_rejection')
+        job = self.db.execute('SELECT last_error,available_at-clock_timestamp() AS wait FROM protocol_indexer.consumer_jobs WHERE consumer=%s', (CONSUMER,)).fetchone()
+        self.assertEqual(job['last_error'], 'ReproducedRejection')
+        self.assertGreater(job['wait'].total_seconds(), 3000)
+        self.assertIsNone(consumer.run_one(self.db))
+        # Native admission is kept, and not woken into another rejection.
+        native = self.db.execute("SELECT last_error,available_at>clock_timestamp()+interval '1 hour' AS later FROM protocol_indexer.consumer_jobs WHERE consumer='native-social-v1' AND transaction_id=%s", (txid,)).fetchone()
+        self.assertEqual(native['last_error'], 'parsed_room_sender_pending:1:' + fingerprint)
+        self.assertTrue(native['later'])
+
+    def test_forced_refresh_reproducing_rejected_proof_stops_and_quarantines_once(self):
+        from chats_worker import Resolver
+        for with_input in (False, True):
+            row, good = sender_fixture() if with_input else OutputBindingTests().fixture()
+            txid = row['transaction_id']
+            self.db.execute('INSERT INTO protocol_indexer.canonical(transaction_id,revision,source_transaction,ever_accepted) VALUES(%s,1,%s,true) ON CONFLICT(transaction_id) DO NOTHING', (txid, Jsonb(row['source_transaction'])))
+            # Native rejected a structurally complete proof; the archive can
+            # only rebuild that same proof (for example it omits committed fields).
+            self.db.execute('INSERT INTO protocol_indexer.evidence(transaction_id,receipt) VALUES(%s,%s) ON CONFLICT(transaction_id) DO UPDATE SET receipt=EXCLUDED.receipt', (txid, Jsonb(good)))
+            fp = self.db.execute("SELECT encode(sha256(convert_to(receipt::text,'UTF8')),'hex') AS fp FROM protocol_indexer.evidence WHERE transaction_id=%s", (txid,)).fetchone()['fp']
+            with tempfile.TemporaryDirectory() as root:
+                resolver = Resolver(root, 'https://archive', 'https://archive', 'testnet-10')
+                try:
+                    def collect(identifier, *, use_cache=True):
+                        if identifier == txid.hex():
+                            result = copy.deepcopy(good); result.pop('input0', None)
+                            return result
+                        return copy.deepcopy(good['input0']['previous_transaction'])
+                    resolve = resolver.resolve_sender if with_input else resolver.resolve_outputs
+                    for _ in range(3):
+                        with self.db.transaction(), patch.object(resolver, 'collect_body', side_effect=collect):
+                            with self.assertRaises(ReproducedRejection):
+                                resolve(self.db, row, fp)
+                    self.assertEqual(len(list((resolver.root / 'quarantine').glob('*native-rejected-*'))), 1)
+                    self.assertEqual(self.db.execute('SELECT receipt FROM protocol_indexer.evidence WHERE transaction_id=%s', (txid,)).fetchone()['receipt'], good)
+                finally:
+                    resolver.db.close()
 
     def test_native_fingerprint_passes_only_to_matching_current_admission(self):
         txid = self.ingest(b'kchat:1:tip:proof')
