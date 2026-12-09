@@ -35,7 +35,7 @@
       "kaposts_projection.rs": "d7a0070d4a3862803952c5429ff8031e170840fa0059b8f69e3b67a51831f1bd",
       "kaposts_projection.sql": "e6b10705f47ecb58eb1f61f5946d5897c65d6a2ee7f2a8611f2e452db3b7e4f7",
       "transaction_evidence.rs": "a5c8654e65326d707bc2728ad9f5e5dcbcd474c8dc9b27b60f18801394c41494",
-      "rooms.rs": "ebb930749abf4059ee8028917a8c09b1b11b7bfdc90462f5f85eb3696640ded7",
+      "rooms.rs": "6f7018b9b03616d0561ddd862cd70a599a21fcee9e604501175c90652e0d3ffd",
       "rooms.sql": "8f33828bbec280aca6412e5c577ea3a53d63bd667a8ef1411cdf2f860f76f382",
       "read_views.rs": "2deacd0b117958074c2e68091d173a7f8d79f7dee03f832615cfd4f030a24af0",
       "read_views.sql": "45e2f787297fd4b1b25b93adeda4be9d4f2eb01bb65d5701a297904d11d1da03",
@@ -45,7 +45,7 @@
       "retained_history.rs": "423bea4dd595ffe49936eec35a0a70860c003b21cb12f546bd8cb7e8f9cb8a53",
       "source_fence.sql": "927f86e18074a6b9e9ba5f56cbe82b15e5263e103a9dd2bf464e29f14fa87065"
     },
-    "build_source_manifest": "b87f1b9147461111d4445c2c40735398a3c84b117518cd933c4ece70e167b859",
+    "build_source_manifest": "dc5824d545da5378951121d0010782178b6f46657773191553b2b04c80d518ee",
     "source_reviewed": true,
     "native_rust_compilation": true,
     "runtime_accepted": false,
@@ -56,8 +56,11 @@
     "postgres_contracts_passed": 69,
     "python_tests_passed": 316,
     "old_code_negative_control": "3 Rust (pure) and 2 Python tests fail on origin/dev code",
-    "runtime_image": "sha256:0195268e83f0f84f3d19378e203f27ff181c33b85a335e39d9e29f0dbb18e87c",
-    "contract_image": "sha256:c592e00567f9e1cfd5f0aab13dd590d44a21b58bc026845a78d16250511f5146"
+    "comment_only_predecessor_manifest": "b87f1b9147461111d4445c2c40735398a3c84b117518cd933c4ece70e167b859",
+    "predecessor_runtime_image": "sha256:0195268e83f0f84f3d19378e203f27ff181c33b85a335e39d9e29f0dbb18e87c",
+    "predecessor_contract_image": "sha256:c592e00567f9e1cfd5f0aab13dd590d44a21b58bc026845a78d16250511f5146",
+    "runtime_image": "sha256:5f571264bc9056b464ca25d575069fa511d7fa37111c5d3ed98dae4a64394252",
+    "contract_image": "sha256:bcd66f08b4a88cbac155a2497c236054d5403574ddfcd50e68e46fa9cdb7cb63"
   },
   "upstream_repository": "https://github.com/thesheepcat/K-indexer",
   "upstream_revision": "917863f49623aa6802e5ad4c0e246581470d93cb",
