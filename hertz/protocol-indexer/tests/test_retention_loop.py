@@ -69,3 +69,15 @@ class RetentionComposeTests(unittest.TestCase):
                 patch.object(loop, 'run_pass', side_effect=loop.Stopped) as run:
             loop.main()
         self.assertEqual(run.call_args.args[1:3], (24, 12))
+
+
+class RetentionEnvironmentFileTests(unittest.TestCase):
+    def test_dev_env_sets_only_bounded_known_retention_knobs(self):
+        values = {}
+        for line in (Path(__file__).parents[1] / 'retention.dev.env').read_text().splitlines():
+            if line.strip() and not line.lstrip().startswith('#'):
+                key, _, value = line.partition('=')
+                values[key] = int(value)
+        self.assertEqual(set(values), {'PROTOCOL_RETENTION_INTERVAL_SECONDS', 'PROTOCOL_RETENTION_MAX_BATCHES'})
+        self.assertTrue(10 <= values['PROTOCOL_RETENTION_INTERVAL_SECONDS'] <= 86400)
+        self.assertTrue(1 <= values['PROTOCOL_RETENTION_MAX_BATCHES'] <= 100)
