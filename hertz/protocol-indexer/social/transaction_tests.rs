@@ -158,6 +158,19 @@ fn pure_room_unbindable_v1_covenant_parent_uses_real_author_signature() {
         }
         assert!(sender_if_complete("mainnet", &id, &changed["body"], &changed["receipt"]).is_err(), "{field}");
     }
+    // A parent receipt not bound to the exact canonical outpoint/network is a
+    // malformed proof needing repair, never an unbindable archive body.
+    for field in ["transaction_id", "network", "schema_version", "rpc_transaction"] {
+        let mut changed = value.clone();
+        let parent = &mut changed["receipt"]["input0"]["previous_transaction"];
+        parent[field] = match field {
+            "transaction_id" => "ab".repeat(32).into(),
+            "network" => "testnet-10".into(),
+            "schema_version" => 2.into(),
+            _ => serde_json::Value::Null,
+        };
+        assert!(sender_if_complete("mainnet", &id, &changed["body"], &changed["receipt"]).is_err(), "{field}");
+    }
 }
 
 #[test]
