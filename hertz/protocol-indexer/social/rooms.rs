@@ -208,7 +208,48 @@ pub(crate) fn sender_if_complete(
     }
     // A present but malformed/rejected funding proof still requires a fresh
     // receipt, including explicit null; never downgrade it to missing evidence.
-    sender(network, id, body, receipt).map(Some)
+    match sender(network, id, body, receipt) {
+        Ok(verdict) => Ok(Some(verdict)),
+        Err(rejected) => {
+            // The public archive omits committed fields of some funding bodies
+            // (for example nonzero input sequences of v1 covenant spends), so
+            // refetching can never SDK-bind them. When the parent receipt is
+            // bound to the exact canonical outpoint and network but its body
+            // cannot be SDK-checked, the same independent author signature that
+            // covers a pruned parent decides attribution. Misbound parent
+            // receipts, and shapes the signature path does not cover, keep the
+            // fingerprinted rejection.
+            if !funding_parent_unbindable(network, body, receipt) {
+                return Err(rejected);
+            }
+            match signed_author_if_complete(network, id, body, receipt) {
+                Ok(Some(verdict)) => Ok(Some(verdict)),
+                _ => Err(rejected),
+            }
+        }
+    }
+}
+
+// The parent receipt names the exact canonical input0 outpoint and configured
+// network, yet its archive body cannot be SDK-checked (unparseable or not
+// reproducing that transaction ID).
+fn funding_parent_unbindable(network: &str, body: &Value, receipt: &Value) -> bool {
+    let previous = &receipt["input0"]["previous_transaction"];
+    let Some(first) = body["inputs"]
+        .as_array()
+        .and_then(|inputs| inputs.iter().find(|i| unsigned(&i["index"]).ok() == Some(0)))
+    else {
+        return false;
+    };
+    let Ok(previous_id) = canonical_bytes(&first["previous_outpoint_hash"]) else {
+        return false;
+    };
+    let previous_id = hex::encode(previous_id);
+    previous["schema_version"].as_u64() == Some(1)
+        && previous["network"].as_str() == Some(network)
+        && previous["transaction_id"].as_str() == Some(previous_id.as_str())
+        && previous["rpc_transaction"].is_object()
+        && CheckedTransaction::checked(&previous["rpc_transaction"], &previous_id).is_err()
 }
 
 fn signed_author_if_complete(

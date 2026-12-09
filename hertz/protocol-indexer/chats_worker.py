@@ -22,6 +22,7 @@ from psycopg.types.json import Jsonb
 from protocol_indexer.archive import HEX64, bind_output_evidence, bind_sender_evidence, checked_receipt, input0_evidence, integer, verify_transaction_evidence
 from protocol_indexer.chats import ChatsConsumer, EvidencePending, NativeTransport, SourceProofRequired, native_transaction
 from protocol_indexer.cli import check_source
+from protocol_indexer.evidence import ReproducedRejection
 from protocol_indexer.journal import connect
 
 HERE = Path(__file__).resolve().parent
@@ -294,9 +295,12 @@ class Resolver(history.History):
             receipt = None
             if saved:
                 if refresh:
-                    # Keep adverse evidence. Bypass both immutable body files
-                    # on this refresh, without racing any newer cache writer.
-                    self.save(self.root / 'quarantine' / (txid + '-native-rejected-' + str(time.time_ns()) + '.json.gz'), saved['receipt'])
+                    # Keep adverse evidence once per rejected SQL receipt. Bypass
+                    # both immutable body files on this refresh, without racing
+                    # any newer cache writer.
+                    adverse = self.root / 'quarantine' / (txid + '-native-rejected-' + rejected_fingerprint + '.json.gz')
+                    if not adverse.exists():
+                        self.save(adverse, saved['receipt'])
                 else:
                     try:
                         receipt = checked_receipt(saved['receipt'], txid, self.network,
@@ -329,7 +333,12 @@ class Resolver(history.History):
                   WHEN jsonb_typeof(protocol_indexer.evidence.receipt)='object'
                   THEN protocol_indexer.evidence.receipt || EXCLUDED.receipt ELSE EXCLUDED.receipt END
                 WHERE encode(sha256(convert_to(protocol_indexer.evidence.receipt::text,'UTF8')),'hex')=%s
-                RETURNING receipt""", (row['transaction_id'], Jsonb(receipt), rejected_fingerprint)).fetchone()
+                RETURNING receipt,encode(sha256(convert_to(receipt::text,'UTF8')),'hex') AS fingerprint""",
+                (row['transaction_id'], Jsonb(receipt), rejected_fingerprint)).fetchone()
+            if stored is not None and stored['fingerprint'] == rejected_fingerprint:
+                # The archive reproduced the rejected proof byte for byte. Waking
+                # native would only reject it again and restart this refresh.
+                raise ReproducedRejection('archive_reproduced_rejected_proof')
             if stored is None:
                 # A second writer published while HTTP was running. SQL CAS
                 # preserves that proof; only acknowledge if usable for this job.

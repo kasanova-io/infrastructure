@@ -753,6 +753,10 @@ writes for that refresh, retaining adverse files and a rejected-SQL audit copy.
 A final atomic SQL fingerprint comparison preserves any newer concurrent proof;
 that newer proof is revalidated/reused or the job defers. Original no-hash
 markers still support missing proof. No source/history/native fact is deleted.
+Adverse receipts are quarantined once per rejected fingerprint. A refresh that
+rebuilds the exact rejected proof does not wake native; the job keeps its
+admission and retries hourly (`ReproducedRejection`) instead of looping on
+uncached archive HTTP.
 
 Archive I/O holds only the evidence job, allowing source revisions to advance.
 The final canonical revision fence retains changed work; missing evidence defers
