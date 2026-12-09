@@ -1,0 +1,17 @@
+# Disk-hygiene entries in ren's crontab on hertz (`crontab -l`).
+# Install or update: copy disk-alert.sh to /home/ren/scripts/disk-alert.sh (mode 0755),
+# then make these lines match. Other entries in that crontab belong to their own services.
+#
+# Storage layout: "/" holds docker volumes (/var/lib/docker/volumes), Postgres
+# (/home/ren/pgdata) and home directories. Images and build cache live in the
+# containerd root on /mnt/kaspa-mainnet, so the prunes below free space there, not on "/".
+
+# Disk alert: warning >=80% daily, critical >=90% hourly, to the ops Telegram chat.
+*/15 * * * * /home/ren/scripts/disk-alert.sh >> /tmp/disk-alert.log 2>&1
+
+# Weekly: unused images, stopped containers, unused networks older than 7 days.
+30 4 * * 0 docker system prune -af --filter 'until=168h' >> /tmp/docker-prune.log 2>&1
+30 4 * * 0 docker builder prune -af --filter 'until=168h' >> /tmp/docker-prune.log 2>&1
+
+# Hourly: cap the default builder's cache.
+45 * * * * /usr/bin/flock -n /tmp/hertz-build-cache-prune.lock /usr/bin/docker buildx prune --builder default --all --force --reserved-space 5GB --max-used-space 10GB >> /tmp/docker-prune.log 2>&1
