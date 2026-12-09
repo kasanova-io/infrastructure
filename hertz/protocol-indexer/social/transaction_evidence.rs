@@ -62,9 +62,12 @@ fn normalized_rpc(raw: &Value) -> Result<Value> {
         }
         // Version >= 1 uses computeBudget instead of sigOpCount. Archive
         // bodies represent the unused field as null, whereas RpcTransaction
-        // requires its zero sentinel. Keep v0 sigOpCount mandatory and let
-        // the SDK reject nonzero/conflicting fields and mismatched IDs.
-        if !legacy_v0 && input["sigOpCount"].is_null() {
+        // requires its zero sentinel. Archive v0 bodies also encode a real
+        // zero sigOpCount (for example a P2SH spend) as null. The v0 SDK ID
+        // excludes sigOpCount, so this default cannot bind a different
+        // transaction. Signature execution never trusts it: the public-room
+        // author path independently requires the canonical sig_op_count.
+        if input["sigOpCount"].is_null() {
             input["sigOpCount"] = 0u8.into();
         }
         for key in ["sequence", "sigOpCount", "computeBudget"] {

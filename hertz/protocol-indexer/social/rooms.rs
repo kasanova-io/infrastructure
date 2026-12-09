@@ -208,7 +208,20 @@ pub(crate) fn sender_if_complete(
     }
     // A present but malformed/rejected funding proof still requires a fresh
     // receipt, including explicit null; never downgrade it to missing evidence.
-    sender(network, id, body, receipt).map(Some)
+    match sender(network, id, body, receipt) {
+        Ok(verdict) => Ok(Some(verdict)),
+        Err(rejected) => {
+            // The public archive omits committed fields of some funding bodies
+            // (for example nonzero input sequences of v1 covenant spends), so
+            // refetching can never SDK-bind them. The same independent author
+            // signature that covers a pruned parent then decides attribution.
+            // Any shape it does not cover keeps the fingerprinted rejection.
+            match signed_author_if_complete(network, id, body, receipt) {
+                Ok(Some(verdict)) => Ok(Some(verdict)),
+                _ => Err(rejected),
+            }
+        }
+    }
 }
 
 fn signed_author_if_complete(

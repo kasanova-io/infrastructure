@@ -9,6 +9,16 @@ from psycopg.pq import TransactionStatus
 CONSUMER = 'output-evidence-v1'
 
 
+class ReproducedRejection(EvidencePending):
+    """A forced refresh rebuilt the exact proof native already rejected.
+
+    The archive cannot supply a bindable body, so another immediate refetch is
+    only repeated uncached HTTP and duplicate quarantine. Keep the job and its
+    native admission; retry rarely in case the archive or native verifier changes.
+    """
+    retry = '1 hour'
+
+
 class EvidenceConsumer:
     def __init__(self, network, source_id, resolve, resolve_sender=None):
         self.network, self.source_id, self.resolve = network, source_id, resolve
@@ -74,6 +84,11 @@ class EvidenceConsumer:
                         wake = job['transaction_id']
                     else:
                         settled = True
+            except ReproducedRejection:
+                conn.execute('''UPDATE protocol_indexer.consumer_jobs
+                    SET available_at=clock_timestamp()+%s::interval,last_error='ReproducedRejection'
+                    WHERE consumer=%s AND transaction_id=%s''', (ReproducedRejection.retry, CONSUMER, job['transaction_id']))
+                return 'reproduced_rejection'
             except EvidencePending:
                 conn.execute('''UPDATE protocol_indexer.consumer_jobs
                     SET available_at=clock_timestamp()+interval '5 seconds',last_error='EvidencePending'

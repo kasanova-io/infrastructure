@@ -109,11 +109,68 @@ fn pure_archive_v1_unused_sigop_null_preserves_sdk_identity_and_strict_fields() 
     rpc["inputs"][0]["computeBudget"] = json!(0);
     let id = fixture_transaction_id(&rpc).unwrap();
     for missing in [false, true] {
+        // v0 IDs exclude sigOpCount; the archive's null zero still binds the
+        // exact SDK ID and never stands in for a signature-path sigop count.
         let mut archive = rpc.clone();
         if missing { archive["inputs"][0].as_object_mut().unwrap().remove("sigOpCount"); }
         else { archive["inputs"][0]["sigOpCount"] = Value::Null; }
+        let checked = CheckedTransaction::checked(&archive, &id).unwrap();
+        assert_eq!(checked.transaction().inputs[0].compute_commit.sig_op_count(), Some(0));
+        archive["lockTime"] = json!(1);
         assert!(CheckedTransaction::checked(&archive, &id).is_err());
     }
+}
+
+fn archive_null_room(kind: &str) -> serde_json::Value {
+    // Accepted mainnet public-room broadcasts stuck in PROD since 2026-11-25.
+    // Exact canonical body and archive receipt; public chain data only.
+    let all: serde_json::Value = serde_json::from_str(include_str!("archive_null_rooms.json")).unwrap();
+    all[kind].clone()
+}
+
+#[test]
+fn pure_room_unbindable_v1_covenant_parent_uses_real_author_signature() {
+    use crate::rooms::{Verdict, sender, sender_if_complete};
+    let value = archive_null_room("v1_covenant_parent");
+    let id = hex::decode(value["transaction_id"].as_str().unwrap()).unwrap();
+    // The archive reports the parent's nonzero input sequences as null, so its
+    // SDK ID can never be recomputed, however often the body is refetched.
+    let parent = &value["receipt"]["input0"]["previous_transaction"];
+    assert_eq!(parent["rpc_transaction"]["version"], 1);
+    assert!(crate::transaction_evidence::CheckedTransaction::checked(
+        &parent["rpc_transaction"], parent["transaction_id"].as_str().unwrap()).is_err());
+    assert!(sender("mainnet", &id, &value["body"], &value["receipt"]).is_err());
+    let Some(Verdict::Verified(author)) =
+        sender_if_complete("mainnet", &id, &value["body"], &value["receipt"]).unwrap()
+    else { panic!("real author signature not verified") };
+    assert_eq!(Some(author.as_str()), value["receipt"]["input0"]["address"].as_str());
+    // Changed canonical signature/script/amount keeps the original rejection.
+    for field in ["signature_script", "previous_outpoint_script", "previous_outpoint_amount"] {
+        let mut changed = value.clone();
+        let input = &mut changed["body"]["inputs"][0];
+        match field {
+            "previous_outpoint_amount" => input[field] = (input[field].as_u64().unwrap() + 1).into(),
+            _ => {
+                let mut bytes = hex::decode(&input[field].as_str().unwrap()[2..]).unwrap();
+                bytes[10] ^= 1;
+                input[field] = format!("\\x{}", hex::encode(bytes)).into();
+            }
+        }
+        assert!(sender_if_complete("mainnet", &id, &changed["body"], &changed["receipt"]).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn pure_room_v0_null_zero_sigop_input_binds_sdk_identity() {
+    use crate::rooms::{Verdict, sender_if_complete};
+    let value = archive_null_room("v0_zero_sigop_input");
+    let id = hex::decode(value["transaction_id"].as_str().unwrap()).unwrap();
+    let rpc = &value["receipt"]["rpc_transaction"];
+    // Second input spends P2SH with sigOpCount 0 (node value); archive says null.
+    assert!(rpc["inputs"][1]["sigOpCount"].is_null());
+    crate::transaction_evidence::CheckedTransaction::checked(rpc, value["transaction_id"].as_str().unwrap()).unwrap();
+    let verdict = sender_if_complete("mainnet", &id, &value["body"], &value["receipt"]).unwrap();
+    assert!(matches!(verdict, Some(Verdict::Verified(_)) | Some(Verdict::Forged { .. })), "{verdict:?}");
 }
 
 // SDK-coherent isolated transaction bodies, not signatures/UTXO/chain proof.
