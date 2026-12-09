@@ -245,6 +245,18 @@ def prune_source(conn, before_ms, limit=10000):
                                 WHERE s.transaction_id = t.transaction_id), false)
               AND (NOT protocol_indexer.is_candidate(t.payload)
                    OR EXISTS (SELECT 1 FROM protocol_indexer.canonical c WHERE c.transaction_id = t.transaction_id))
+              -- Native Chats source proof reads the input0 funding body from
+              -- this table. Pruning it while delivery is outstanding turns a
+              -- pending message into a permanently unprovable job.
+              AND t.transaction_id <> ALL (ARRAY(
+                SELECT decode(substr(i->>'previous_outpoint_hash', 3), 'hex')
+                FROM protocol_indexer.consumer_jobs j
+                JOIN protocol_indexer.canonical c ON c.transaction_id = j.transaction_id
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(c.source_transaction->'inputs') = 'array'
+                         THEN c.source_transaction->'inputs' ELSE '[]'::jsonb END) i
+                WHERE j.consumer = 'native-chats-v1' AND i->>'index' = '0'
+                  AND i->>'previous_outpoint_hash' ~ '^.x[0-9a-f]{64}$'))
             ORDER BY t.block_time LIMIT %s FOR UPDATE OF t SKIP LOCKED
         """, (before_ms, limit)).fetchall()]
         if ids:

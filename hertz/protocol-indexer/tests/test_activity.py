@@ -166,3 +166,36 @@ class ActivityTests(PostgresHarness):
         self.assertEqual(self.scalar("SELECT count(*) FROM protocol_indexer.activity_pending"), 0)
         self.db.execute("DELETE FROM transactions_acceptances WHERE transaction_id=%s", (txid,))
         self.assertEqual(self.scalar("SELECT count(*) FROM protocol_indexer.activity_pending"), 1)
+
+    def test_outstanding_chats_delivery_keeps_its_funding_body_until_acknowledged(self):
+        # Native Chats source proof rereads the input0 funding body from the
+        # retained source; the fixture spends outpoint b"p"*32 index 0.
+        parent = b"p" * 32
+        self.body(parent, None, timestamp=1000)
+        self.accept(parent)
+        message = self.ingest(b"ciph_msg:1:comm:retained-parent", timestamp=4000)
+        self.activity_handled()
+        self.assertEqual(self.scalar("""SELECT count(*) FROM protocol_indexer.consumer_jobs
+            WHERE consumer='native-chats-v1' AND transaction_id=%s""", (message,)), 1)
+        self.assertEqual(prune_source(self.db, 3000), 0)
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM transactions WHERE transaction_id=%s", (parent,)).fetchone())
+        # Other consumers' jobs never pin the funding body.
+        self.db.execute("DELETE FROM protocol_indexer.consumer_jobs WHERE consumer='native-chats-v1'")
+        self.db.execute("""INSERT INTO protocol_indexer.consumer_jobs(consumer,transaction_id)
+            VALUES ('native-social-v1',%s) ON CONFLICT DO NOTHING""", (message,))
+        self.assertEqual(prune_source(self.db, 3000), 1)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM transactions WHERE transaction_id=%s", (parent,)).fetchone())
+
+    def test_malformed_canonical_inputs_do_not_block_retention(self):
+        old = self.txid()
+        self.body(old, None, timestamp=1000)
+        message = self.ingest(b"ciph_msg:1:comm:malformed-inputs", timestamp=4000)
+        self.activity_handled()
+        self.db.execute("""UPDATE protocol_indexer.canonical SET source_transaction=jsonb_set(source_transaction,'{inputs}',
+            '[{"index":0,"previous_outpoint_hash":null},{"index":0,"previous_outpoint_hash":"zz"}]') WHERE transaction_id=%s""", (message,))
+        self.assertEqual(prune_source(self.db, 3000), 1)
+        self.db.execute("""UPDATE protocol_indexer.canonical SET source_transaction=jsonb_set(source_transaction,'{inputs}','{}')
+            WHERE transaction_id=%s""", (message,))
+        self.body(old, None, timestamp=1000)
+        self.activity_handled()
+        self.assertEqual(prune_source(self.db, 3000), 1)
