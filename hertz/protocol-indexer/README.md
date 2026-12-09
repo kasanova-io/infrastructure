@@ -646,6 +646,13 @@ volumes. Initialize the additive SQL schema and replay the supported raw
 families before starting the connector. Existing public services keep their
 writers and volumes until full six-family live/backfill acceptance and cutover.
 
+A deployment whose connector is defined outside `compose.chats.yaml` (the shared
+production cutover bundle) adds the same delivery healthcheck with
+`compose.chats-connector-health.yaml` as an extra `-f` after its own compose file,
+recreating only `chats-connector` (`up -d --no-deps chats-connector`). It reports
+unhealthy when the shared source cursor stops advancing or the oldest Chats job
+is older than 120 s.
+
 ## Public Chats provider handoff
 
 When replacing a public Chats scanner, include `compose.chats-provider.yaml`
