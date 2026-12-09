@@ -292,8 +292,12 @@ profile after real native Activity consumption is active. It reuses the tested
 adapter image, private source configuration and read-only binding. The reviewed
 `retention_loop.py` is mounted read-only; no image rebuild, Docker socket, host
 timer or additional scanner is required. `PROTOCOL_RAW_RETENTION_HOURS` defaults
-to 24 hours. The loop drains up to twelve batches, then waits five minutes, with SQL
-deadlines and cleanup of its own child on shutdown. It never enables Simply
+to 24 hours. The loop drains up to `PROTOCOL_RETENTION_MAX_BATCHES` (default 12)
+10,000-row batches, then waits `PROTOCOL_RETENTION_INTERVAL_SECONDS` (default 300),
+with SQL deadlines and cleanup of its own child on shutdown. Each batch takes about
+one millisecond per row and the pruner serializes on one advisory lock, so raise
+throughput for a backlog by lowering the interval and raising the batch count, not
+by running a second pruner. It never enables Simply
 pruning or acknowledges a consumer. Pending capture, unhandled Activity and
 canonical acceptance/evidence remain governed by the existing pruner's guards.
 Bind actual retained deployments to their existing database/account/network,
