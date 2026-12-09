@@ -213,10 +213,12 @@ pub(crate) fn sender_if_complete(
         Err(rejected) => {
             // The public archive omits committed fields of some funding bodies
             // (for example nonzero input sequences of v1 covenant spends), so
-            // refetching can never SDK-bind them. Only for that exact case, the
-            // same independent author signature that covers a pruned parent
-            // decides attribution. Malformed or misbound proofs, and shapes the
-            // signature path does not cover, keep the fingerprinted rejection.
+            // refetching can never SDK-bind them. When the parent receipt is
+            // bound to the exact canonical outpoint and network but its body
+            // cannot be SDK-checked, the same independent author signature that
+            // covers a pruned parent decides attribution. Misbound parent
+            // receipts, and shapes the signature path does not cover, keep the
+            // fingerprinted rejection.
             if !funding_parent_unbindable(network, body, receipt) {
                 return Err(rejected);
             }
@@ -229,7 +231,8 @@ pub(crate) fn sender_if_complete(
 }
 
 // The parent receipt names the exact canonical input0 outpoint and configured
-// network, yet its archive body cannot reproduce that SDK transaction ID.
+// network, yet its archive body cannot be SDK-checked (unparseable or not
+// reproducing that transaction ID).
 fn funding_parent_unbindable(network: &str, body: &Value, receipt: &Value) -> bool {
     let previous = &receipt["input0"]["previous_transaction"];
     let Some(first) = body["inputs"]
