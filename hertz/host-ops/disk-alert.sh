@@ -33,7 +33,9 @@ send() {
         echo "DRY_RUN: $1"
         return 0
     fi
-    curl -sS --max-time 10 \
+    # --fail-with-body: a Telegram rejection (HTTP 4xx/5xx) must fail the send,
+    # otherwise the cooldown state is written and the alert is silently lost.
+    curl -sS --fail-with-body --max-time 10 \
         "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
         -d "chat_id=${TELEGRAM_CHAT_ID}" \
         --data-urlencode "text=$1" \
