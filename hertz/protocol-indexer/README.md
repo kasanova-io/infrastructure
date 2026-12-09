@@ -297,7 +297,8 @@ to 24 hours. The loop drains up to `PROTOCOL_RETENTION_MAX_BATCHES` (default 12)
 with SQL deadlines and cleanup of its own child on shutdown. Each batch takes about
 one millisecond per row and the pruner serializes on one advisory lock, so raise
 throughput for a backlog by lowering the interval and raising the batch count, not
-by running a second pruner. It never enables Simply
+by running a second pruner. DEV's values are tracked in `retention.dev.env`
+(pass it with `--env-file`); PROD sets neither variable. It never enables Simply
 pruning or acknowledges a consumer. Pending capture, unhandled Activity and
 canonical acceptance/evidence remain governed by the existing pruner's guards.
 Bind actual retained deployments to their existing database/account/network,
