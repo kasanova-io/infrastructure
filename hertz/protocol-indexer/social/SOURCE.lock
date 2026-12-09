@@ -46,10 +46,18 @@
       "source_fence.sql": "927f86e18074a6b9e9ba5f56cbe82b15e5263e103a9dd2bf464e29f14fa87065"
     },
     "build_source_manifest": "b87f1b9147461111d4445c2c40735398a3c84b117518cd933c4ece70e167b859",
-    "source_reviewed": false,
-    "native_rust_compilation": false,
+    "source_reviewed": true,
+    "native_rust_compilation": true,
     "runtime_accepted": false,
-    "activated": false
+    "activated": false,
+    "native_pure_tests_passed": 39,
+    "native_unit_tests_passed": 70,
+    "postgres_contracts_accepted": true,
+    "postgres_contracts_passed": 69,
+    "python_tests_passed": 316,
+    "old_code_negative_control": "3 Rust (pure) and 2 Python tests fail on origin/dev code",
+    "runtime_image": "sha256:0195268e83f0f84f3d19378e203f27ff181c33b85a335e39d9e29f0dbb18e87c",
+    "contract_image": "sha256:c592e00567f9e1cfd5f0aab13dd590d44a21b58bc026845a78d16250511f5146"
   },
   "upstream_repository": "https://github.com/thesheepcat/K-indexer",
   "upstream_revision": "917863f49623aa6802e5ad4c0e246581470d93cb",
