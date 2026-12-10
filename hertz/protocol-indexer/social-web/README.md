@@ -1,11 +1,11 @@
 # Private shared Social API overlay
 
-## English and Spanish translation
+## Public Social translation
 
 The unified indexer supports on-demand translation of current public posts,
 replies, quotes, poll questions and channel messages through Gemini 3.5 Flash-Lite
 on an unbilled Free tier Google project. The provider detects the source language; the only
-accepted targets are `en` and `es`. Clients request indexed IDs, never arbitrary
+accepted targets match notification locales: `en`, `es`, `ru`, `de` and `zh-Hans`. Clients request indexed IDs, never arbitrary
 text:
 
 ```text

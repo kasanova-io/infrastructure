@@ -63,18 +63,40 @@ struct ProviderText {
 pub(crate) enum Target {
     En,
     Es,
+    Ru,
+    De,
+    #[serde(rename = "zh-Hans")]
+    ZhHans,
 }
 impl Target {
     fn code(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::Es => "es",
+            Self::Ru => "ru",
+            Self::De => "de",
+            Self::ZhHans => "zh-Hans",
         }
     }
     fn name(self) -> &'static str {
         match self {
             Self::En => "English",
             Self::Es => "Spanish",
+            Self::Ru => "Russian",
+            Self::De => "German",
+            Self::ZhHans => "Simplified Chinese",
+        }
+    }
+    fn matches_source(self, source: &str) -> bool {
+        match self {
+            // A generic Chinese language tag does not establish script. Keep
+            // Traditional-to-Simplified conversion eligible for translation.
+            Self::ZhHans => {
+                source == "zh-Hans"
+                    || source.starts_with("zh-Hans-")
+                    || matches!(source, "zh-CN" | "zh-SG")
+            }
+            _ => source.split('-').next() == Some(self.code()),
         }
     }
 }
@@ -639,11 +661,7 @@ impl Translator {
             );
             // Text the provider itself identifies as already in the target
             // language is never replaced by its generation.
-            let already_target = result
-                .detected_source_language
-                .split('-')
-                .next()
-                .is_some_and(|code| code == target.code());
+            let already_target = target.matches_source(&result.detected_source_language);
             let text = if already_target {
                 prose[index].to_string()
             } else {
