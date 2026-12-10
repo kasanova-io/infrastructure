@@ -75,7 +75,7 @@ impl Provider {
                 assert!(body["texts"].as_array().unwrap().len()<=128);
                 assert!(body["texts"].as_array().unwrap().iter().map(|v|v.as_str().unwrap().chars().count()).sum::<usize>()<=25000);
                 assert!(body.get("source").is_none(),"source language must be detected");
-                assert_eq!(body["targetLanguage"], if body["target"]=="en" {"English"} else {"Spanish"});
+                assert_eq!(body["targetLanguage"], match body["target"].as_str().unwrap() {"en"=>"English","es"=>"Spanish","ru"=>"Russian","de"=>"German","zh-Hans"=>"Simplified Chinese",_=>panic!("unexpected target")});
                 calls.lock().await.push(body.clone());
                 let delay = if mode.load(Ordering::Relaxed) == SLOW_RESPONSE_MODE {
                     Duration::from_millis(10500)
@@ -99,7 +99,7 @@ impl Provider {
                             else if mode.load(Ordering::Relaxed)==3 {text.replace("ZXQ","CORRUPTED")}
                             else if mode.load(Ordering::Relaxed)==4 {format!("<script>{text}</script>")}
                             else if let Some(tokens)=text.strip_prefix("Ich werde morgen ").and_then(|v|v.strip_suffix(" kaufen.")) {format!("I will buy {tokens} tomorrow.")}
-                            else if text.contains("こんにちは") {text.replace("こんにちは",if target=="en" {"Hello"} else {"Hola"})}
+                            else if text.contains("こんにちは") {text.replace("こんにちは",match target {"en"=>"Hello","es"=>"Hola","ru"=>"Привет","de"=>"Hallo","zh-Hans"=>"你好",_=>panic!("unexpected target")})}
                             else if text=="l'ami" {"friend &amp; colleague".into()}
                             else {format!("{target}:{text}")};
                             let language=match mode.load(Ordering::Relaxed) {13=>"Japanese",14=>" \n",15=>"ja_<script>",WRONG_DIRECTION_MODE=>target,_=>"ja"};
@@ -143,14 +143,14 @@ fn input(text: &str) -> PublicText {
 }
 
 #[test]
-fn pure_translation_accepts_only_english_spanish_and_indexed_ids() {
-    for code in ["en", "es"] {
+fn pure_translation_accepts_app_locales_and_indexed_ids() {
+    for code in ["en", "es", "ru", "de", "zh-Hans"] {
         assert!(
             serde_json::from_value::<TranslationQuery>(json!({"id":"ab".repeat(32),"target":code}))
                 .is_ok()
         );
     }
-    for code in ["fr", "EN", "es-MX", ""] {
+    for code in ["fr", "EN", "es-MX", "zh", "zh-Hant", ""] {
         assert!(
             serde_json::from_value::<TranslationQuery>(json!({"id":"ab".repeat(32),"target":code}))
                 .is_err()
@@ -858,4 +858,50 @@ async fn postgres_translation_router_uses_current_public_text_edits_revocations_
     );
     translator.cache.close().await;
     db.pool.close().await;
+}
+
+#[test]
+fn pure_translation_source_passthrough_respects_language_and_script() {
+    for (target, source) in [
+        (Target::En, "en-US"),
+        (Target::Es, "es-MX"),
+        (Target::Ru, "ru"),
+        (Target::De, "de-DE"),
+        (Target::ZhHans, "zh-Hans"),
+        (Target::ZhHans, "zh-Hans-CN"),
+        (Target::ZhHans, "zh-CN"),
+        (Target::ZhHans, "zh-SG"),
+    ] {
+        assert!(target.matches_source(source), "{target:?}: {source}");
+    }
+    for source in ["zh", "zh-Hant", "zh-TW", "zh-Hant-TW", "ja", "en"] {
+        assert!(!Target::ZhHans.matches_source(source), "{source}");
+    }
+}
+#[tokio::test]
+async fn pure_translation_reuses_cache_for_every_notification_locale() {
+    let provider = Provider::start().await;
+    let dir = CacheDirectory::new();
+    let translator = provider.translator(&dir.database()).await;
+    for (target, expected) in [
+        (Target::En, "Hello"),
+        (Target::Es, "Hola"),
+        (Target::Ru, "Привет"),
+        (Target::De, "Hallo"),
+        (Target::ZhHans, "你好"),
+    ] {
+        let (result, cached) = translator
+            .translate(&input("こんにちは"), target)
+            .await
+            .unwrap();
+        assert_eq!(result.text, expected);
+        assert!(!cached);
+        let (reused, cached) = translator
+            .translate(&input("こんにちは"), target)
+            .await
+            .unwrap();
+        assert_eq!(reused.text, expected);
+        assert!(cached);
+    }
+    assert_eq!(provider.count().await, 5);
 }
