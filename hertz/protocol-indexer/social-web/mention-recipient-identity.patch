@@ -1,0 +1,43 @@
+--- a/K-webserver/src/database_postgres_impl.rs
++++ b/K-webserver/src/database_postgres_impl.rs
+@@ -1759,6 +1759,22 @@
+         options: QueryOptions,
+     ) -> DatabaseResult<PaginatedResult<ContentRecord>> {
+         let mentioned_user_pubkey_bytes = Self::decode_hex_to_bytes(user_public_key)?;
++        // Schnorr wallet identity is the x-coordinate. Only mention recipients
++        // accept its historical compressed aliases; author/profile/block keys
++        // and the requester's identity retain their existing exact semantics.
++        let x_only = match mentioned_user_pubkey_bytes.as_slice() {
++            bytes if bytes.len() == 32 => Some(bytes),
++            [2 | 3, rest @ ..] if rest.len() == 32 => Some(rest),
++            _ => None,
++        };
++        let mentioned_user_pubkeys = match x_only {
++            Some(x) => vec![
++                x.to_vec(),
++                [vec![2], x.to_vec()].concat(),
++                [vec![3], x.to_vec()].concat(),
++            ],
++            None => vec![mentioned_user_pubkey_bytes.clone()],
++        };
+         let requester_pubkey_bytes = Self::decode_hex_to_bytes(requester_pubkey)?;
+         let limit = options.limit.unwrap_or(20) as i64;
+         let offset_limit = limit + 1; // Get one extra to check if there are more
+@@ -1814,7 +1830,7 @@
+                 WHERE EXISTS (
+                     SELECT 1
+                     FROM k_mentions m
+-                    WHERE m.mentioned_pubkey = $1
++                    WHERE m.mentioned_pubkey = ANY($1::bytea[])
+                       AND m.content_id = c.transaction_id
+                       AND m.content_type = c.content_type
+                 )
+@@ -1936,7 +1952,7 @@
+         );
+ 
+         // Build query with parameter binding
+-        let mut query_builder = sqlx::query(&query).bind(&mentioned_user_pubkey_bytes);
++        let mut query_builder = sqlx::query(&query).bind(&mentioned_user_pubkeys);
+ 
+         // Add cursor parameters if present
+         if let Some(before_cursor) = &options.before {
