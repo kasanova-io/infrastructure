@@ -1711,11 +1711,53 @@ async fn poll_fixture(pool: &PgPool, n: u8) {
 }
 
 #[tokio::test]
+async fn postgres_shared_reads_poll_kind_mentions_remain_supported() {
+    let db = setup().await;
+    poll_fixture(&db.pool, 70).await;
+    mention(&db.pool, 70, "poll", viewer(), true).await;
+    let requester = hex::encode(viewer());
+    let page = db.get_contents_mentioning_user(&requester, &requester, options(1))
+        .await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    let api = ApiHandlers::new(Arc::new(PostgresDbManager {
+        pool: db.pool.clone(), shared: db.shared.clone(),
+    }));
+    let detail: serde_json::Value = serde_json::from_str(
+        &api.get_post_details(&hex::encode(id(70)), &requester).await.unwrap(),
+    ).unwrap();
+    assert_eq!(detail["post"]["contentType"], json!("poll"));
+    assert_eq!(detail["post"]["mentionedPubkeys"], json!([requester]));
+    let notifications: serde_json::Value = serde_json::from_str(
+        &api.get_notifications_paginated(&requester, 1, None, None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        notifications["notifications"][0]["contentType"],
+        json!("poll")
+    );
+    assert_eq!(
+        notifications["notifications"][0]["protocol"],
+        json!("kchat")
+    );
+    assert_eq!(
+        notifications["notifications"][0]["poll"],
+        detail["post"]["poll"]
+    );
+
+
+}
+
+#[tokio::test]
 async fn postgres_shared_reads_poll_metadata_is_visible_in_feed_detail_search_and_current_revision_only()
  {
     let db = setup().await;
     poll_fixture(&db.pool, 70).await;
-    mention(&db.pool, 70, "poll", viewer(), true).await;
+    // Native KaChat polls keep mentions as post-kind rows (accepted7503 shape).
+    // Their Schnorr target is x-only even when the viewer key is compressed.
+    let recipient = viewer()[1..].to_vec();
+    mention(&db.pool, 70, "post", recipient.clone(), true).await;
     sqlx::query("INSERT INTO public.k_hashtags(content_id,block_time,sender_pubkey,hashtag) VALUES($1,1700000000000,$2,'poll')")
         .bind(id(70)).bind(author()).execute(&db.pool).await.unwrap();
     let requester = hex::encode(viewer());
@@ -1738,6 +1780,7 @@ async fn postgres_shared_reads_poll_metadata_is_visible_in_feed_detail_search_an
     )
     .unwrap();
     assert_eq!(detail["post"]["contentType"], json!("poll"));
+    assert_eq!(detail["post"]["mentionedPubkeys"], json!([hex::encode(&recipient)]));
     assert_eq!(detail["post"]["poll"]["closesAt"], json!(1700003600000u64));
     let search: serde_json::Value = serde_json::from_str(
         &api.search_posts_paginated(&requester, "hi", 1, None, None)
@@ -1751,25 +1794,18 @@ async fn postgres_shared_reads_poll_metadata_is_visible_in_feed_detail_search_an
         .await
         .unwrap();
     assert_eq!(mentions.items.len(), 1);
-    let notifications: serde_json::Value = serde_json::from_str(
-        &api.get_notifications_paginated(&requester, 1, None, None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        notifications["notifications"][0]["contentType"],
-        json!("poll")
-    );
-    assert_eq!(
-        notifications["notifications"][0]["protocol"],
-        json!("kchat")
-    );
-    assert_eq!(
-        notifications["notifications"][0]["poll"],
-        detail["post"]["poll"]
-    );
-
+    let crate::models::ContentRecord::Post(mentioned) = &mentions.items[0] else {
+        panic!("Expected typed poll post");
+    };
+    assert_eq!(mentioned.mentioned_pubkeys, vec![hex::encode(&recipient)]);
+    for target in [recipient.clone(), [vec![2], recipient.clone()].concat(), [vec![3], recipient.clone()].concat()] {
+        let page = db.get_contents_mentioning_user(&hex::encode(target), &requester, options(1)).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        let crate::models::ContentRecord::Post(post) = &page.items[0] else {
+            panic!("Expected typed poll post");
+        };
+        assert_eq!(post.transaction_id, hex::encode(id(70)));
+    }
     let hashtag = db
         .get_hashtag_content("poll", &requester, options(1))
         .await

@@ -1,0 +1,47 @@
+--- a/K-webserver/src/database_postgres_impl.rs
++++ b/K-webserver/src/database_postgres_impl.rs
+@@ -1595,7 +1595,7 @@
+             SELECT ps.id, ps.transaction_id, ps.block_time, ps.sender_pubkey,
+                    ps.sender_signature, ps.base64_encoded_message, ps.content_type,
+                    COALESCE(ARRAY(SELECT encode(m.mentioned_pubkey, 'hex') FROM k_mentions m
+-                                  WHERE m.content_id = ps.transaction_id AND m.content_type = ps.content_type), '{{}}') as mentioned_pubkeys,
++                                  WHERE m.content_id = ps.transaction_id AND (m.content_type = ps.content_type OR (ps.content_type = 'poll' AND m.content_type = 'post'))), '{{}}') as mentioned_pubkeys,
+                    ps.replies_count, ps.quotes_count, ps.up_votes_count, ps.down_votes_count,
+                    ps.is_upvoted, ps.is_downvoted,
+                    COALESCE(b.base64_encoded_nickname, '') as user_nickname,
+@@ -1832,7 +1832,7 @@
+                     FROM k_mentions m
+                     WHERE m.mentioned_pubkey = ANY($1::bytea[])
+                       AND m.content_id = c.transaction_id
+-                      AND m.content_type = c.content_type
++                      AND (m.content_type = c.content_type OR (c.content_type = 'poll' AND m.content_type = 'post'))
+                 )
+                   AND kb.blocked_user_pubkey IS NULL{cursor_conditions}
+                 {order_clause}
+@@ -1898,7 +1898,7 @@
+                     ARRAY(
+                         SELECT encode(m.mentioned_pubkey, 'hex')
+                         FROM k_mentions m
+-                        WHERE m.content_id = cs.transaction_id AND m.content_type = cs.content_type
++                        WHERE m.content_id = cs.transaction_id AND (m.content_type = cs.content_type OR (cs.content_type = 'poll' AND m.content_type = 'post'))
+                     ),
+                     '{{}}'::text[]
+                 ) as mentioned_pubkeys,
+@@ -2148,7 +2148,7 @@
+                     ARRAY(
+                         SELECT m.mentioned_pubkey
+                         FROM k_mentions m
+-                        WHERE m.content_id = c.transaction_id AND m.content_type = c.content_type
++                        WHERE m.content_id = c.transaction_id AND (m.content_type = c.content_type OR (c.content_type = 'poll' AND m.content_type = 'post'))
+                     ),
+                     ARRAY[]::bytea[]
+                 ) as mentioned_pubkeys,
+@@ -3635,7 +3635,7 @@
+             SELECT ps.id, ps.transaction_id, ps.block_time, ps.sender_pubkey,
+                    ps.sender_signature, ps.base64_encoded_message, ps.content_type,
+                    COALESCE(ARRAY(SELECT encode(m.mentioned_pubkey, 'hex') FROM k_mentions m
+-                                  WHERE m.content_id = ps.transaction_id AND m.content_type = ps.content_type), '{{}}') as mentioned_pubkeys,
++                                  WHERE m.content_id = ps.transaction_id AND (m.content_type = ps.content_type OR (ps.content_type = 'poll' AND m.content_type = 'post'))), '{{}}') as mentioned_pubkeys,
+                    ps.replies_count, ps.quotes_count, ps.up_votes_count, ps.down_votes_count,
+                    ps.is_upvoted, ps.is_downvoted,
+                    COALESCE(b.base64_encoded_nickname, '') as user_nickname,

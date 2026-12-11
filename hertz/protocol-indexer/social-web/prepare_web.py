@@ -12,3 +12,6 @@ for name in ['historical-author-keys.patch','exact-vote-details.patch','content-
 subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(args.inputs/'vote-withdrawal.patch')],cwd=root,check=True)
 
 subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(args.inputs/'mention-recipient-identity.patch')],cwd=root,check=True)
+
+# A typed poll retains the native post-kind mention rows, like its signed wire.
+subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(args.inputs/'typed-poll-mentions.patch')],cwd=root,check=True)
