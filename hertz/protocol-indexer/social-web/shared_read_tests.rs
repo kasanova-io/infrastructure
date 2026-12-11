@@ -866,6 +866,107 @@ async fn postgres_shared_reads_edits_bind_exact_latest_body_tuple_and_literal_ta
 }
 
 #[tokio::test]
+async fn postgres_shared_reads_mentions_resolve_schnorr_recipient_aliases_once_and_page() {
+    let db = setup().await;
+    let x_only = viewer()[1..].to_vec();
+    let aliases = vec![x_only.clone(), [vec![2], x_only.clone()].concat(), viewer()];
+    // Every historical target encoding is visible for each recipient encoding.
+    for (index, target) in aliases.iter().enumerate() {
+        let n = index as u8 + 1;
+        post(&db.pool, n, 1000 + i64::from(n)).await;
+        mention(&db.pool, n, "post", target.clone(), true).await;
+    }
+    // A different x-coordinate remains a different recipient.
+    post(&db.pool, 4, 1004).await;
+    mention(&db.pool, 4, "post", vec![0x33; 32], true).await;
+    // All aliases on one content are one result, not three joined rows.
+    post(&db.pool, 5, 1005).await;
+    for target in &aliases {
+        mention(&db.pool, 5, "post", target.clone(), false).await;
+    }
+    let snapshot: Vec<_> = aliases
+        .iter()
+        .map(|to| json!({"mentioned_pubkey": format!("\\x{}", hex::encode(to))}))
+        .collect();
+    sqlx::query("UPDATE social_shared.actions SET snapshot=$2 WHERE transaction_id=$1")
+        .bind(id(5))
+        .bind(json!({"k_mentions": snapshot}))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let requester = hex::encode(viewer());
+    for recipient in &aliases {
+        let recipient = hex::encode(recipient);
+        let first = db
+            .get_contents_mentioning_user(&recipient, &requester, options(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|item| match item {
+                    crate::models::ContentRecord::Post(p) => p.transaction_id.clone(),
+                    crate::models::ContentRecord::Reply(p) => p.transaction_id.clone(),
+                    crate::models::ContentRecord::Vote(_) =>
+                        panic!("Expected current post content"),
+                })
+                .collect::<Vec<_>>(),
+            vec![hex::encode(id(5)), hex::encode(id(3))]
+        );
+        assert!(first.pagination.has_more);
+        let second = db
+            .get_contents_mentioning_user(
+                &recipient,
+                &requester,
+                QueryOptions {
+                    before: first.pagination.next_cursor,
+                    ..options(2)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second
+                .items
+                .iter()
+                .map(|item| match item {
+                    crate::models::ContentRecord::Post(p) => p.transaction_id.clone(),
+                    crate::models::ContentRecord::Reply(p) => p.transaction_id.clone(),
+                    crate::models::ContentRecord::Vote(_) =>
+                        panic!("Expected current post content"),
+                })
+                .collect::<Vec<_>>(),
+            vec![hex::encode(id(2)), hex::encode(id(1))]
+        );
+        assert!(!second.pagination.has_more);
+    }
+    // Current canonical-source visibility is still authoritative after aliasing.
+    sqlx::query(
+        "UPDATE protocol_indexer.canonical SET accepting_block=NULL WHERE transaction_id=$1",
+    )
+    .bind(id(5))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let page = db
+        .get_contents_mentioning_user(&hex::encode(&x_only), &requester, options(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|item| match item {
+                crate::models::ContentRecord::Post(p) => p.transaction_id.clone(),
+                crate::models::ContentRecord::Reply(p) => p.transaction_id.clone(),
+                crate::models::ContentRecord::Vote(_) => panic!("Expected current post content"),
+            })
+            .collect::<Vec<_>>(),
+        vec![hex::encode(id(3)), hex::encode(id(2)), hex::encode(id(1))]
+    );
+}
+
+#[tokio::test]
 async fn postgres_shared_reads_mentions_keep_any_current_supplier_and_original_recipient() {
     let db = setup().await;
     post(&db.pool, 1, 1000).await;
