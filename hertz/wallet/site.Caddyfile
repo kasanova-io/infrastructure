@@ -48,6 +48,26 @@
             header_up X-API-Key {$PUBLIC_CONFIG_API_KEY}
         }
     }
+
+    # Only the Home latest reading and the four chart periods, with no extra query.
+    @marketSentiment {
+        method GET
+        expression `{http.request.uri}.matches('^/backend/api/v1/fear-greed/(latest|history[?]days=(0|7|30|90))$')`
+    }
+    handle @marketSentiment {
+        uri strip_prefix /backend
+        header >Cache-Control "no-store"
+        reverse_proxy {$PUBLIC_UPSTREAM} {
+            header_up -*
+            header_up Host {$PUBLIC_API_HOST}
+            header_up User-Agent KasanovaBrowserWallet/{$PLATFORM_APP_VERSION}
+            header_up Accept application/json
+            header_up X-Platform web
+            header_up X-App-Version {$PLATFORM_APP_VERSION}
+            header_up X-API-Key {$PUBLIC_CONFIG_API_KEY}
+        }
+    }
+
     handle /backend/* {
         respond "Not found" 404
     }

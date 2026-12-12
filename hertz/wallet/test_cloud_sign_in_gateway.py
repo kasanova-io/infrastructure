@@ -214,7 +214,7 @@ class CloudGatewayTest(unittest.TestCase):
                         b"fixture-root-fallback",
                     )
 
-    def test_existing_environment_key_is_only_used_for_existing_environment_route(self):
+    def test_environment_route_strips_client_identity_and_query(self):
         for environment, gateway in self.gateways.items():
             with self.subTest(environment=environment):
                 status, _headers, body = gateway.request(
@@ -234,6 +234,79 @@ class CloudGatewayTest(unittest.TestCase):
                 ):
                     self.assertNotIn(key, upstream)
 
+    def test_market_sentiment_forwards_only_the_wallet_reads_without_identity(self):
+        forged = {
+            **FORGED,
+            "Accept": "text/plain",
+            "User-Agent": "fixture-client",
+            "X-Platform": "fixture-native",
+            "X-App-Version": "fixture-old",
+            "X-Extra": "fixture-forged",
+        }
+        for environment, gateway in self.gateways.items():
+            for resource in (
+                "latest",
+                "history?days=0",
+                "history?days=7",
+                "history?days=30",
+                "history?days=90",
+            ):
+                with self.subTest(environment=environment, resource=resource):
+                    path = "/api/v1/fear-greed/" + resource
+                    status, headers, body = gateway.request(
+                        "GET", "/wallet/backend" + path, forged
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+                    value = json.loads(body)
+                    self.assertEqual(value["path"], path)
+                    upstream = {k.lower(): v for k, v in value["headers"].items()}
+                    self.assertEqual(upstream["host"], "fixture-api.invalid")
+                    self.assertEqual(upstream["accept"], "application/json")
+                    self.assertNotEqual(upstream["user-agent"], "fixture-client")
+                    self.assertEqual(upstream["x-api-key"], "fixture-environment-key")
+                    self.assertEqual(upstream["x-platform"], "web")
+                    self.assertEqual(upstream["x-app-version"], "0.9.0")
+                    for key in (
+                        "authorization",
+                        "cookie",
+                        "x-user-id",
+                        "x-qa-explore-nft-mode",
+                        "x-extra",
+                    ):
+                        self.assertNotIn(key, upstream)
+
+    def test_market_sentiment_rejects_other_paths_queries_and_methods(self):
+        prefix = "/wallet/backend/api/v1/fear-greed/"
+        for environment, gateway in self.gateways.items():
+            for resource in (
+                "latest/",
+                "latest?user_id=admin",
+                "latest?days=30",
+                "history",
+                "history?days=-1",
+                "history?days=1",
+                "history?days=030",
+                "history?days=366",
+                "history?days=30&days=7",
+                "history?days=30&api_key=other",
+                "history?days=30%26user_id=admin",
+                "history/other?days=30",
+                "other",
+            ):
+                with self.subTest(environment=environment, resource=resource):
+                    self.assertEqual(
+                        gateway.request("GET", prefix + resource, FORGED)[0], 404
+                    )
+            for method in ("HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+                for resource in ("latest", "history?days=30"):
+                    with self.subTest(
+                        environment=environment, method=method, resource=resource
+                    ):
+                        self.assertEqual(
+                            gateway.request(method, prefix + resource, FORGED)[0], 404
+                        )
+
     def test_existing_backend_permissions_and_dev_read_scope_are_preserved(self):
         for environment, gateway in self.gateways.items():
             for path in (
@@ -242,6 +315,8 @@ class CloudGatewayTest(unittest.TestCase):
                 "vault-backups",
                 "provider-recovery",
                 "fee-service/kns",
+                "users/fixture/profile",
+                "browser/profile",
             ):
                 with self.subTest(environment=environment, path=path):
                     self.assertEqual(
