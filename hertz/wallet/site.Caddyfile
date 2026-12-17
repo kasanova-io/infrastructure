@@ -76,7 +76,7 @@
         expression `{http.request.uri} == '/backend/api/v1/operations/social/notify'`
         header Origin https://kasanova.app
         header Sec-Fetch-Site same-origin
-        header Content-Type application/json
+        header_regexp socialJson Content-Type `(?i)^application/json(?:;[ \t]*charset=(?:"utf-8"|utf-8))?$`
     }
     handle @socialActivity {
         request_body {

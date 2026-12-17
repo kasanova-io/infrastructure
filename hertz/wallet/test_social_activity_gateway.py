@@ -22,7 +22,10 @@ class AcceptedLocator(fixture.Echo):
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class SocialActivityGatewayTest(unittest.TestCase):
@@ -53,7 +56,7 @@ class SocialActivityGatewayTest(unittest.TestCase):
 
     def headers(self, mode):
         return {'Origin': 'https://' + ('dev.' if mode == 'dev' else '') + 'kasanova.app',
-                'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json',
+                'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json; charset=utf-8',
                 **fixture.FORGED}
 
     def test_only_fixed_announcement_reaches_configured_upstream(self):
@@ -70,6 +73,23 @@ class SocialActivityGatewayTest(unittest.TestCase):
             for denied in ('authorization', 'cookie', 'x-user-id', 'x-qa-explore-nft-mode', 'origin'):
                 self.assertNotIn(denied, headers)
 
+    def test_existing_social_compatibility_declaration_survives_configuration_read(self):
+        for mode in self.gateways:
+            status, _, body = self.gateways[mode].request('GET', '/wallet/backend/api/v1/environment',
+                {**fixture.FORGED, 'X-Social-Bridge-Version': '1'})
+            self.assertEqual(status, 200)
+            headers = {k.lower(): v for k, v in json.loads(body)['headers'].items()}
+            self.assertEqual(headers['x-social-bridge-version'], '1')
+            self.assertNotIn('x-user-id', headers)
+            self.assertNotIn('x-qa-explore-nft-mode', headers)
+
+    def test_json_media_type_accepts_the_actual_http_utf8_header(self):
+        for mode in self.gateways:
+            for value in ('application/json', 'application/json; charset=utf-8', 'Application/JSON; charset="UTF-8"'):
+                headers = self.headers(mode)
+                headers['Content-Type'] = value
+                self.assertEqual(self.request(mode, headers=headers)[0], 200)
+
     def test_missing_foreign_or_same_site_origin_is_denied(self):
         for mode in self.gateways:
             for change in [
@@ -77,6 +97,7 @@ class SocialActivityGatewayTest(unittest.TestCase):
                 {'Origin': 'https://social.kasanova.app'},
                 {'Sec-Fetch-Site': None}, {'Sec-Fetch-Site': 'same-site'},
                 {'Sec-Fetch-Site': 'cross-site'}, {'Content-Type': 'text/plain'},
+                *({'Content-Type': value} for value in ('application/jsonp', 'application/json+xml', 'application/json; charset=latin-1', 'application/json; profile=forged')),
             ]:
                 headers = self.headers(mode)
                 for key, value in change.items():
