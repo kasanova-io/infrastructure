@@ -24,6 +24,24 @@
     }
 }
 
+# Preserve only the already implemented Social compatibility declaration on
+# configuration reads. Public still resolves feature flags and viewer choices.
+(wallet-social-config-proxy) {
+    @socialCompatibleConfig {
+        path /api/v1/environment /api/v1/features
+        expression `{http.request.header.X-Social-Bridge-Version} == '1'`
+    }
+    reverse_proxy @socialCompatibleConfig {$PUBLIC_UPSTREAM} {
+        header_up -*
+        header_up Host {$PUBLIC_API_HOST}
+        header_up Accept application/json
+        header_up X-Platform web
+        header_up X-App-Version {$PLATFORM_APP_VERSION}
+        header_up X-API-Key {$PUBLIC_CONFIG_API_KEY}
+        header_up X-Social-Bridge-Version 1
+    }
+}
+
 :8080 {
     root * /srv
     encode gzip zstd
@@ -61,6 +79,7 @@
         route {
             uri strip_prefix /backend
             rewrite * {path}?
+            import wallet-social-config-proxy
             import wallet-browser-read-proxy
         }
     }
@@ -135,6 +154,32 @@
     handle @news {
         uri strip_prefix /backend
         import wallet-browser-read-proxy
+    }
+
+    # Accepted Social activity is a locator-only announcement, never a wallet
+    # transaction. Public validates its strict schema, configured network and
+    # canonical indexed post before publishing. Credentials stay server-side.
+    @socialActivity {
+        method POST
+        expression `{http.request.uri} == '/backend/api/v1/operations/social/notify'`
+        header Origin https://dev.kasanova.app
+        header Sec-Fetch-Site same-origin
+        header_regexp socialJson Content-Type `(?i)^application/json(?:;[ \t]*charset=(?:"utf-8"|utf-8))?$`
+    }
+    handle @socialActivity {
+        request_body {
+            max_size 256
+        }
+        rewrite * /api/v1/operations/social/notify?
+        reverse_proxy {$PUBLIC_UPSTREAM} {
+            header_up -*
+            header_up Host {$PUBLIC_API_HOST}
+            header_up Content-Type application/json
+            header_up Accept application/json
+            header_up X-Platform web
+            header_up X-App-Version {$PLATFORM_APP_VERSION}
+            header_up X-API-Key {$PUBLIC_ACTIVITY_API_KEY}
+        }
     }
 
     @otherBackend path /backend /backend/*

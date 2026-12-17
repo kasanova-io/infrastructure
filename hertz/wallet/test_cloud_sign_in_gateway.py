@@ -80,6 +80,7 @@ class Gateway:
                 "PUBLIC_UPSTREAM": f"127.0.0.1:{self.echo.server_port}",
                 "PUBLIC_API_HOST": "fixture-api.invalid",
                 "PUBLIC_CONFIG_API_KEY": "fixture-environment-key",
+                "PUBLIC_ACTIVITY_API_KEY": "fixture-activity-key",
                 "PLATFORM_APP_VERSION": "0.9.0",
             }
             for key, value in replacements.items():
@@ -125,10 +126,10 @@ class Gateway:
             self.close()
             raise
 
-    def request(self, method, path, headers=None):
+    def request(self, method, path, headers=None, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.edge_port, timeout=3)
         try:
-            connection.request(method, path, headers=headers or {})
+            connection.request(method, path, headers=headers or {}, body=body)
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:
