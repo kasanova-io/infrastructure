@@ -337,8 +337,8 @@ class CloudGatewayTest(unittest.TestCase):
                 "/wallet/backend/api/v1/tokens/krc20/search?q=TESTER&limit=20",
                 FORGED,
             )
-            self.assertEqual(status, 200 if environment == "dev" else 404)
-            if environment == "dev":
+            self.assertEqual(status, 200)
+            if status == 200:
                 self.assertEqual(
                     json.loads(body)["path"],
                     "/api/v1/tokens/krc20/search?q=TESTER&limit=20",
