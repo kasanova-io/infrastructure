@@ -165,28 +165,6 @@
         import wallet-browser-read-proxy
     }
 
-    @fearGreedLatest {
-        method GET
-        path /backend/api/v1/fear-greed/latest
-    }
-    handle @fearGreedLatest {
-        route {
-            uri strip_prefix /backend
-            rewrite * {path}?
-            import wallet-browser-read-proxy
-        }
-    }
-
-    @fearGreedHistory {
-        method GET
-        path /backend/api/v1/fear-greed/history
-        expression `{http.request.uri.query}.matches('^(days=[0-9]{1,3})?$')`
-    }
-    handle @fearGreedHistory {
-        uri strip_prefix /backend
-        import wallet-browser-read-proxy
-    }
-
     # Accepted Social activity is a locator-only announcement, never a wallet
     # transaction. Public validates its strict schema, configured network and
     # canonical indexed post before publishing. Credentials stay server-side.
