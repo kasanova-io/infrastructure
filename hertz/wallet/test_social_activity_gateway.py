@@ -1,0 +1,100 @@
+"""Exercise the actual bounded announcement routes; no live credentials or posts."""
+import json
+import unittest
+from unittest.mock import patch
+
+import test_cloud_sign_in_gateway as fixture
+
+
+class AcceptedLocator(fixture.Echo):
+    # Echo the upstream wire, including rejection status. Production Public owns
+    # strict locator/canonical/network validation; this fixture spends nothing.
+    def do_POST(self):
+        value = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        try:
+            decoded = json.loads(value)
+        except (ValueError, UnicodeError):
+            self.send_error(422)
+            return
+        body = json.dumps({'path': self.path, 'headers': dict(self.headers),
+                           'body': decoded}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class SocialActivityGatewayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gateways = {}
+        try:
+            with patch.object(fixture, 'Echo', AcceptedLocator):
+                for mode, site in [('prod', 'site.Caddyfile'), ('dev', 'dev-site.Caddyfile')]:
+                    cls.gateways[mode] = fixture.Gateway(site)
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for gateway in cls.gateways.values():
+            gateway.close()
+
+    def request(self, mode, *, method='POST', path=None, headers=None, body=None):
+        return self.gateways[mode].request(method,
+            path or '/wallet/backend/api/v1/operations/social/notify',
+            headers if headers is not None else self.headers(mode),
+            body if body is not None else json.dumps({
+                'network': 'mainnet' if mode == 'prod' else 'testnet',
+                'transaction_id': 'a' * 64,
+            }))
+
+    def headers(self, mode):
+        return {'Origin': 'https://' + ('dev.' if mode == 'dev' else '') + 'kasanova.app',
+                'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json',
+                **fixture.FORGED}
+
+    def test_only_fixed_announcement_reaches_configured_upstream(self):
+        for mode in self.gateways:
+            status, _, raw = self.request(mode)
+            self.assertEqual(status, 200)
+            upstream = json.loads(raw)
+            self.assertEqual(upstream['path'], '/api/v1/operations/social/notify')
+            self.assertEqual(set(upstream['body']), {'network', 'transaction_id'})
+            headers = {k.lower(): v for k, v in upstream['headers'].items()}
+            self.assertEqual(headers['x-api-key'], 'fixture-activity-key')
+            self.assertEqual(headers['host'], 'fixture-api.invalid')
+            self.assertEqual(headers['x-platform'], 'web')
+            for denied in ('authorization', 'cookie', 'x-user-id', 'x-qa-explore-nft-mode', 'origin'):
+                self.assertNotIn(denied, headers)
+
+    def test_missing_foreign_or_same_site_origin_is_denied(self):
+        for mode in self.gateways:
+            for change in [
+                {'Origin': None}, {'Origin': 'https://attacker.invalid'},
+                {'Origin': 'https://social.kasanova.app'},
+                {'Sec-Fetch-Site': None}, {'Sec-Fetch-Site': 'same-site'},
+                {'Sec-Fetch-Site': 'cross-site'}, {'Content-Type': 'text/plain'},
+            ]:
+                headers = self.headers(mode)
+                for key, value in change.items():
+                    if value is None: headers.pop(key)
+                    else: headers[key] = value
+                with self.subTest(mode=mode, change=change):
+                    self.assertEqual(self.request(mode, headers=headers)[0], 404)
+
+    def test_other_routes_queries_methods_and_oversized_body_are_denied(self):
+        for mode in self.gateways:
+            for method in ('GET', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'):
+                self.assertEqual(self.request(mode, method=method)[0], 404)
+            for suffix in ('?network=mainnet', '/extra'):
+                self.assertEqual(self.request(mode, path='/wallet/backend/api/v1/operations/social/notify'+suffix)[0], 404)
+            for path in ('wallets', 'operations/notify', 'operations/kcc20/notify', 'rpc', 'admin'):
+                self.assertEqual(self.request(mode, path='/wallet/backend/api/v1/'+path)[0], 404)
+            self.assertEqual(self.request(mode, body='x' * 257)[0], 413)
+
+
+if __name__ == '__main__':
+    unittest.main()
