@@ -12,7 +12,6 @@
         header_up User-Agent KasanovaBrowserWallet/0.9.0
         header_up Accept application/json
         header_up X-Platform web
-        header_up X-Social-Bridge-Version {http.request.header.X-Social-Bridge-Version}
         header_up X-App-Version {$PLATFORM_APP_VERSION}
         header_up X-API-Key {$PUBLIC_CONFIG_API_KEY}
     }
@@ -22,6 +21,24 @@
     file_server {
         precompressed br gzip
         etag_file_extensions .etag
+    }
+}
+
+# Preserve only the already implemented Social compatibility declaration on
+# configuration reads. Public still resolves feature flags and viewer choices.
+(wallet-social-config-proxy) {
+    @socialCompatibleConfig {
+        path /api/v1/environment /api/v1/features
+        expression `{http.request.header.X-Social-Bridge-Version} == '1'`
+    }
+    reverse_proxy @socialCompatibleConfig {$PUBLIC_UPSTREAM} {
+        header_up -*
+        header_up Host {$PUBLIC_API_HOST}
+        header_up Accept application/json
+        header_up X-Platform web
+        header_up X-App-Version {$PLATFORM_APP_VERSION}
+        header_up X-API-Key {$PUBLIC_CONFIG_API_KEY}
+        header_up X-Social-Bridge-Version 1
     }
 }
 
@@ -62,6 +79,7 @@
         route {
             uri strip_prefix /backend
             rewrite * {path}?
+            import wallet-social-config-proxy
             import wallet-browser-read-proxy
         }
     }

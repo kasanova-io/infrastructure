@@ -14,7 +14,10 @@ class AcceptedLocator(fixture.Echo):
         try:
             decoded = json.loads(value)
         except (ValueError, UnicodeError):
-            self.send_error(422)
+            try:
+                self.send_error(422)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         body = json.dumps({'path': self.path, 'headers': dict(self.headers),
                            'body': decoded}).encode()
@@ -82,6 +85,15 @@ class SocialActivityGatewayTest(unittest.TestCase):
             self.assertEqual(headers['x-social-bridge-version'], '1')
             self.assertNotIn('x-user-id', headers)
             self.assertNotIn('x-qa-explore-nft-mode', headers)
+
+    def test_missing_unknown_and_forged_compatibility_values_stay_stripped(self):
+        for mode in self.gateways:
+            for value in (None, '0', '2', 'forged', '1,2'):
+                headers = dict(fixture.FORGED)
+                if value is not None: headers['X-Social-Bridge-Version'] = value
+                status, _, body = self.gateways[mode].request('GET', '/wallet/backend/api/v1/environment', headers)
+                self.assertEqual(status, 200)
+                self.assertNotIn('x-social-bridge-version', {k.lower(): v for k, v in json.loads(body)['headers'].items()})
 
     def test_json_media_type_accepts_the_actual_http_utf8_header(self):
         for mode in self.gateways:
