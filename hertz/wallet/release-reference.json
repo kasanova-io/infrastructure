@@ -1,13 +1,19 @@
 {
-  "version": "0.9.0+178",
+  "version": "0.9.3+197",
   "prodURL": "https://kasanova.app/wallet/",
   "devURL": "https://dev.kasanova.app/wallet/",
-  "appSource": "adee88c1e9969a27f7efda03f9c94a3c6bb47e49",
-  "sourceInputsSHA256": "bcf88cd30efba05a550b427ddcebbb2924120f88462c2d7e22de19b6668cf5ab",
-  "prodArchiveSHA256": "3c3bfa704ca671bff83af7f694f970af1ed8a3807fbea12b63e73a974d319761",
+  "appSource": "cdf5f9438448ee353d8267cf4c9138448346f785",
+  "sourceInputsSHA256": "498357d8c5fbe61158d420de3df3e42a7867160fa8c954c632cdaa20a924bbfc",
+  "prodArchiveSHA256": "a989cde61626ddb36c154a41aa0aaf2c3a40d2abd9c06a9f90953e38f4a491a4",
   "siteServerImage": "sha256:f9a4db635ef78ebfa647e17a662b1cacf21e3bc632d80a72544808a0f95a94b9",
-  "runtimeReleaseDirectory": "/home/ren/Kasanova/releases/wallet-prod/3c3bfa704ca671bff83a",
+  "runtimeReleaseDirectory": "/home/ren/Kasanova/releases/wallet-prod/a989cde61626ddb36c15",
   "rolloutFlagChanged": false,
   "clientAPIKeysEmpty": true,
-  "nativeOrOTAPublished": false
+  "nativeOrOTAPublished": false,
+  "buildSource": "193010b8ba69232d54528715be2189d81f75547b",
+  "dependencies": [
+    "8abf8971022484b39da8b645d4900e55ac2ff9db",
+    "62858ea9b7882a7f599fb77d8eee161709a4ae79"
+  ],
+  "devArchiveSHA256": "1bd4b98d0a9ece92beae7183dcce06594e9e11ead12709a6243314dad8c98b29"
 }
