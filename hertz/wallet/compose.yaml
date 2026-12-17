@@ -15,6 +15,7 @@ services:
       PUBLIC_UPSTREAM: public_prod:80
       PUBLIC_API_HOST: api.kasanova.io
       PUBLIC_CONFIG_API_KEY: ${PUBLIC_CONFIG_API_KEY:?Server-side PROD environment-read key required}
+      PUBLIC_ACTIVITY_API_KEY: ${PUBLIC_ACTIVITY_API_KEY:?Server-side accepted Social activity credential required}
       PLATFORM_APP_VERSION: 0.9.0
     volumes:
       - ${PLATFORM_RELEASE_DIR:?Verified PROD artifact directory required}:/srv:ro
