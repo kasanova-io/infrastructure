@@ -9,10 +9,10 @@ accepted targets match notification locales: `en`, `es`, `ru`, `de` and `zh-Hans
 text:
 
 ```text
-GET /social-api/v2/get-translation?id=<transaction-id>&target=en
-GET /social-api/v2/get-translation?id=<transaction-id>&target=es
-GET /social-api/v2/get-translation?id=<transaction-id>&kind=broadcast&target=en
-GET /social-api/v2/get-translation?id=<transaction-id>&kind=broadcast&target=es
+GET /social-api/get-translation?id=<transaction-id>&target=en
+GET /social-api/get-translation?id=<transaction-id>&target=es
+GET /social-api/get-translation?id=<transaction-id>&kind=broadcast&target=en
+GET /social-api/get-translation?id=<transaction-id>&kind=broadcast&target=es
 ```
 
 `kind` defaults to `post`. Responses contain `id`, `kind`, `originalText`,
