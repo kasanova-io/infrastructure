@@ -1,11 +1,12 @@
 # Insert this block inside the existing DEV miniapps site, before file_server.
 # Validate the complete candidate Caddyfile before reload.
-# Apply only after the shared legacy reader is healthy; preserve cached clients.
+# Apply only after the shared Social reader is healthy.
 # BEGIN KSNV-411 Social DEV API
+# Installed apps add /v2 to the address themselves: keep it answering.
 handle_path /social-api/v2/* {
     reverse_proxy protocol_social_unified_dev:8080
 }
 handle_path /social-api/* {
-    reverse_proxy protocol_social_legacy_dev:8080
+    reverse_proxy protocol_social_unified_dev:8080
 }
 # END KSNV-411 Social DEV API

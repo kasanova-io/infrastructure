@@ -15,6 +15,7 @@ indexer.kasanova.io {
         Access-Control-Expose-Headers "X-Kasia-Has-More, X-Kasia-Next-Cursor"
     }
 
+    # Installed apps add /v2 to the address themselves: keep it answering.
     handle_path /social-api/v2/* {
         respond @maintenance 404
         reverse_proxy protocol_social_unified_prod:8080 {
@@ -26,7 +27,7 @@ indexer.kasanova.io {
 
     handle_path /social-api/* {
         respond @maintenance 404
-        reverse_proxy protocol_social_legacy_prod:8080 {
+        reverse_proxy protocol_social_unified_prod:8080 {
             health_uri /health
             health_interval 30s
             health_timeout 5s
