@@ -116,10 +116,10 @@ require the existing source/network binding. Neither service publishes a port.
 
 Social has one public address: `/social-api` on the indexer origin, configured as
 `clients.social_indexer`, and it returns everything. `/social-api/v2` is the same
-reader. Installed apps add `/v2` themselves and save private channels under that
-text, so keep the route until no supported app uses it, and never rename the
-saved value. The miniapps host keeps the same two routes for cached pages. The
-K-only reader has no public route.
+reader, kept with Public's `clients.social_indexer_unified` only for installed
+apps. Those apps match saved poll votes and private channels against its exact
+text, so neither may change or disappear while they are in use. The miniapps host
+keeps the same two routes for cached pages. The K-only reader has no public route.
 The existing read-only role also needs access to `social_shared_legacy_api`,
 `social_shared_api.current_polls`, `social_shared.current_retained_wire_roots`
 and SELECT on `social_shared.retained_wire_roots` before activation. The legacy
