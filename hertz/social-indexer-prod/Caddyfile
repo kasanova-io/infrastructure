@@ -1,10 +1,9 @@
 # Insert inside miniapps.kasanova.io, before file_server; validate before reload.
-# Apply only after the shared legacy reader is healthy; preserve cached clients.
+# Apply only after the shared Social reader is healthy.
 # BEGIN KSNV-411 Social PROD API
-handle_path /social-api/v2/* {
-    reverse_proxy protocol_social_unified_prod:8080
-}
+# /v2 is an alias of the same address, for apps installed before it was dropped.
 handle_path /social-api/* {
-    reverse_proxy protocol_social_legacy_prod:8080
+    uri strip_prefix /v2
+    reverse_proxy protocol_social_unified_prod:8080
 }
 # END KSNV-411 Social PROD API
