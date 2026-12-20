@@ -114,20 +114,12 @@ root. `social-api-unified --shared-read-contract unified` includes both roots,
 verified tip counts and current poll metadata. Explicit read-contract arguments
 require the existing source/network binding. Neither service publishes a port.
 
-Keep `clients.social_indexer` on the legacy contract for cached older pages.
-Cached clients can also retain the original miniapps `/social-api` URL. At
-cutover, its existing Social Caddy snippet must target the same shared legacy
-reader as the indexer host. Start and verify that reader before applying either
-route, and switch the cached miniapps route before a shared native writer can
-insert KaChat rows into the common native tables. The old unfiltered webserver
-is not a safe fallback after mixed-root projection has started; retain a working
-shared legacy reader during recovery instead.
-Root-aware Social, Explorer, Profile and native search prefer the separately
-configured `clients.social_indexer_unified`; when absent they use the existing
-client. The proposed mixed route is `/social-api/v2` on the existing configured
-indexer origin. Public's owner must coordinate that key and strip both clients
-with ordinary Social availability. Tips/Predictions rollout leases stay
-independent. This source change does not activate a route or change Public.
+Social has one public address: `/social-api` on the indexer origin, configured as
+`clients.social_indexer`, and it returns everything. `/social-api/v2` is only an
+alias of it, kept with Public's `clients.social_indexer_unified` for installed
+apps. Those apps match saved poll votes and private channels against its exact
+text, so neither may change or disappear while they are in use. The miniapps host
+answers the same way for cached pages. The K-only reader has no public route.
 The existing read-only role also needs access to `social_shared_legacy_api`,
 `social_shared_api.current_polls`, `social_shared.current_retained_wire_roots`
 and SELECT on `social_shared.retained_wire_roots` before activation. The legacy
@@ -137,11 +129,10 @@ These are read grants only; the API role must retain no projection write rights.
 
 ### Prepared ingress
 
-The existing DEV and PROD indexer Caddy site blocks include `/social-api/v2/*`
-for unified reads and `/social-api/*` for the compatible K-only contract. More
-specific unified paths route first. Each strips only its own prefix and reuses
-the existing maintenance matcher after stripping; Chats paths and `/healthz`
-keep their existing upstreams. These source files do not establish activation.
+The DEV and PROD indexer Caddy site blocks route `/social-api/*` to the unified
+reader. The block strips that prefix, then the `/v2` alias, and reuses the
+existing maintenance matcher after stripping; Chats paths and `/healthz` keep
+their existing upstreams.
 
 After the corresponding network's history, source binding, read grants and
 actual API contracts pass, include `compose.social-ingress.yaml` with the normal
