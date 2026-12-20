@@ -115,11 +115,11 @@ verified tip counts and current poll metadata. Explicit read-contract arguments
 require the existing source/network binding. Neither service publishes a port.
 
 Social has one public address: `/social-api` on the indexer origin, configured as
-`clients.social_indexer`, and it returns everything. `/social-api/v2` is the same
-reader, kept with Public's `clients.social_indexer_unified` only for installed
+`clients.social_indexer`, and it returns everything. `/social-api/v2` is only an
+alias of it, kept with Public's `clients.social_indexer_unified` for installed
 apps. Those apps match saved poll votes and private channels against its exact
 text, so neither may change or disappear while they are in use. The miniapps host
-keeps the same two routes for cached pages. The K-only reader has no public route.
+answers the same way for cached pages. The K-only reader has no public route.
 The existing read-only role also needs access to `social_shared_legacy_api`,
 `social_shared_api.current_polls`, `social_shared.current_retained_wire_roots`
 and SELECT on `social_shared.retained_wire_roots` before activation. The legacy
@@ -129,11 +129,10 @@ These are read grants only; the API role must retain no projection write rights.
 
 ### Prepared ingress
 
-The DEV and PROD indexer Caddy site blocks route both `/social-api/v2/*` and
-`/social-api/*` to the unified reader, the longer path first. Each strips only
-its own prefix and reuses the existing maintenance matcher after stripping;
-Chats paths and `/healthz` keep their existing upstreams. These source files do
-not establish activation.
+The DEV and PROD indexer Caddy site blocks route `/social-api/*` to the unified
+reader. The block strips that prefix, then the `/v2` alias, and reuses the
+existing maintenance matcher after stripping; Chats paths and `/healthz` keep
+their existing upstreams.
 
 After the corresponding network's history, source binding, read grants and
 actual API contracts pass, include `compose.social-ingress.yaml` with the normal
