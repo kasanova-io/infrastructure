@@ -87,6 +87,36 @@ CREATE TABLE IF NOT EXISTS protocol_indexer.consumer_jobs (
 );
 CREATE INDEX IF NOT EXISTS consumer_jobs_ready ON protocol_indexer.consumer_jobs (consumer, available_at);
 
+-- Keep the original job and its unique key even in the dead-letter queue.
+-- A new revision supersedes the delay without capture locking an in-flight job.
+ALTER TABLE protocol_indexer.consumer_jobs
+    ADD COLUMN IF NOT EXISTS funding_failures integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS funding_revision bigint,
+    ADD COLUMN IF NOT EXISTS quarantined_at timestamptz;
+
+-- A transaction ID commits to the entire funding body. Never reconstruct
+-- a parent from just an address/amount or insert it back into live capture.
+CREATE TABLE IF NOT EXISTS protocol_indexer.chat_funding (
+    transaction_id bytea PRIMARY KEY,
+    body public.transactions NOT NULL,
+    remaining smallint[] NOT NULL,
+    CHECK ((body).transaction_id IS NOT DISTINCT FROM transaction_id)
+);
+
+CREATE INDEX IF NOT EXISTS chat_funding_consumed ON protocol_indexer.chat_funding(transaction_id)
+    WHERE cardinality(remaining)=0;
+
+-- The same input-zero reference protects both live and retained parents.
+CREATE OR REPLACE VIEW protocol_indexer.chat_funding_pins AS
+    SELECT decode(substr(i->>'previous_outpoint_hash', 3), 'hex') AS transaction_id
+    FROM protocol_indexer.consumer_jobs j
+    JOIN protocol_indexer.canonical c USING (transaction_id)
+    CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(c.source_transaction->'inputs') = 'array'
+             THEN c.source_transaction->'inputs' ELSE '[]'::jsonb END) i
+    WHERE j.consumer = 'native-chats-v1' AND i->>'index' = '0'
+      AND i->>'previous_outpoint_hash' ~ '^.x[0-9a-f]{64}$';
+
 -- The file cursor acknowledges durable staging, never a transient HTTP result.
 -- Deferred history survives process exit and a caller advancing to the next page.
 CREATE TABLE IF NOT EXISTS protocol_indexer.archive_jobs (
