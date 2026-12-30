@@ -488,7 +488,13 @@ fn parent_row(sql: &mut postgres::Transaction<'_>, id: &[u8]) -> Result<Value> {
               +coalesce(octet_length(o.script_public_key_address),0)+coalesce(octet_length(o.covenant_id),0)+64)
               FROM unnest(t.outputs) o),0)<=$2::bigint
         THEN CASE WHEN octet_length(to_jsonb(t)::text)<=$2::bigint THEN to_jsonb(t)::text ELSE NULL END ELSE NULL END ELSE NULL END
-        FROM public.transactions t WHERE transaction_id=$1",&[&id,&limit])?
+        FROM (
+            SELECT * FROM public.transactions WHERE transaction_id=$1
+            UNION ALL
+            SELECT (f.body).* FROM protocol_indexer.chat_funding f
+            WHERE f.transaction_id=$1 AND NOT EXISTS (
+                SELECT 1 FROM public.transactions WHERE transaction_id=$1)
+        ) t",&[&id,&limit])?
         .context("source proof parent source row missing")?;
     let raw: Option<String> = row.get(0);
     let raw = raw.context("source proof parent source size unsupported")?;
