@@ -10,21 +10,30 @@ import time
 import psycopg
 from psycopg.rows import dict_row
 
+from .chats import MISSING_FUNDING
+
 
 def snapshot(conn, max_age, prior, now):
-    row = conn.execute("""SELECT
-        (SELECT value FROM vars WHERE key='block_checkpoint') AS checkpoint,
-        (SELECT extract(epoch FROM clock_timestamp()-min(queued_at))
-         FROM protocol_indexer.pending) AS capture_age,
-        count(*) AS queued,
-        extract(epoch FROM clock_timestamp()-min(coalesce(e.recorded_at,c.first_observed_at))) AS delivery_age
+    row = conn.execute("""WITH jobs AS (
+        SELECT j.available_at, j.quarantined_at, coalesce(e.recorded_at,c.first_observed_at) AS since,
+            (c.accepting_block IS NULL AND c.ever_accepted)
+                OR coalesce((c.source_transaction->>'block_time')::bigint>=cfg.activated_at_ms,false) AS live,
+            (j.quarantined_at IS NOT NULL AND j.funding_revision=c.revision
+                AND j.last_error=%s) IS TRUE AS parked
         FROM protocol_indexer.consumer_jobs j
         JOIN protocol_indexer.canonical c USING(transaction_id)
         CROSS JOIN protocol_indexer.config cfg
         LEFT JOIN protocol_indexer.events e ON e.transaction_id=c.transaction_id AND e.revision=c.revision
-        WHERE j.consumer='native-chats-v1'
-          AND ((c.accepting_block IS NULL AND c.ever_accepted)
-               OR coalesce((c.source_transaction->>'block_time')::bigint>=cfg.activated_at_ms,false))""").fetchone()
+        WHERE j.consumer='native-chats-v1')
+        SELECT (SELECT value FROM vars WHERE key='block_checkpoint') AS checkpoint,
+        (SELECT extract(epoch FROM clock_timestamp()-min(queued_at))
+         FROM protocol_indexer.pending) AS capture_age,
+        count(*) FILTER (WHERE live AND NOT parked) AS queued,
+        count(*) FILTER (WHERE parked) AS quarantined,
+        extract(epoch FROM clock_timestamp()-min(since) FILTER (WHERE live AND NOT parked)) AS delivery_age,
+        extract(epoch FROM clock_timestamp()-min(quarantined_at) FILTER (WHERE parked)) AS quarantine_age,
+        greatest(0,extract(epoch FROM clock_timestamp()-min(available_at) FILTER (WHERE live AND parked))) AS replay_overdue
+        FROM jobs""", (MISSING_FUNDING,)).fetchone()
     checkpoint = row['checkpoint']
     if not isinstance(checkpoint, str) or re.fullmatch('[0-9a-f]{64}', checkpoint) is None:
         raise ValueError('missing shared source cursor')
@@ -39,11 +48,14 @@ def snapshot(conn, max_age, prior, now):
         state = (prior if prior['checkpoint'] == checkpoint
                  else {'checkpoint': checkpoint, 'changed_at': now, 'advanced': True})
     ages = {name: float(row[name]) if row[name] is not None else None
-            for name in ('capture_age', 'delivery_age')}
+            for name in ('capture_age', 'delivery_age', 'replay_overdue')}
     ages['source_progress_age'] = now - state['changed_at']
     healthy = state['advanced'] and all(value is None or -30 <= value <= max_age for value in ages.values())
     return ({'healthy': healthy, 'source_advance_observed': state['advanced'],
-             'queued': row['queued'], 'max_age_seconds': max_age, **ages}, state)
+             'queued': row['queued'], 'max_age_seconds': max_age,
+             'quarantined': row['quarantined'],
+             'quarantine_age': None if row['quarantine_age'] is None else float(row['quarantine_age']),
+             'delivery_degraded': bool(row['quarantined']), **ages}, state)
 
 
 def main():

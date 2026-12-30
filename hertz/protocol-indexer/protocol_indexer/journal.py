@@ -223,6 +223,50 @@ class BackfillAdapter:
             return rows[-1]["transaction_id"] if rows else None
 
 
+def _retain_funding(conn, ids):
+    """Fold a bounded, locked raw batch into the unspent funding inventory.
+
+    Only a live accepted spender old enough to prune can retire an output.
+    Seed both ends first: a child may expire before its parent (block order,
+    pending activity, or SKIP LOCKED). An empty inventory is a tombstone
+    until that parent's raw row is removed, preventing accidental reseeding.
+    """
+    # Lock current live acceptances through removal. A concurrent VCP
+    # removal that wins the lock must not be counted as a confirmed spend.
+    conn.execute("""SELECT transaction_id FROM public.transactions_acceptances
+        WHERE transaction_id=ANY(%s) ORDER BY transaction_id FOR SHARE""", (ids,))
+    conn.execute("""WITH affected AS (
+        SELECT unnest(%s::bytea[]) AS id
+        UNION
+        SELECT i.previous_outpoint_hash
+        FROM public.transactions t
+        JOIN public.transactions_acceptances a USING (transaction_id)
+        CROSS JOIN LATERAL unnest(t.inputs) i
+        WHERE t.transaction_id=ANY(%s) AND NOT a.is_archive_seed AND a.block_hash IS NOT NULL
+    )
+    INSERT INTO protocol_indexer.chat_funding (transaction_id, body, remaining)
+    SELECT t.transaction_id, t, ARRAY(SELECT o.index FROM unnest(t.outputs) o)
+    FROM affected k JOIN public.transactions t ON t.transaction_id=k.id
+    JOIN public.transactions_acceptances a ON a.transaction_id=k.id
+    WHERE NOT a.is_archive_seed AND a.block_hash IS NOT NULL
+      AND cardinality(t.inputs)>0 AND cardinality(t.outputs)>0
+    ON CONFLICT (transaction_id) DO NOTHING""", (ids, ids))
+    # Spend against earlier batches as well. The pruner advisory lock
+    # serializes this with all inventory changes. Never count one index twice.
+    conn.execute("""WITH spent AS (
+        SELECT i.previous_outpoint_hash AS parent, array_agg(DISTINCT i.previous_outpoint_index)
+            FILTER (WHERE i.previous_outpoint_index IS NOT NULL) AS indices
+        FROM public.transactions t
+        JOIN public.transactions_acceptances a USING (transaction_id)
+        CROSS JOIN LATERAL unnest(t.inputs) i
+        WHERE t.transaction_id=ANY(%s) AND NOT a.is_archive_seed AND a.block_hash IS NOT NULL
+        GROUP BY i.previous_outpoint_hash
+    )
+    UPDATE protocol_indexer.chat_funding f
+    SET remaining=ARRAY(SELECT n FROM unnest(f.remaining) n WHERE NOT n=ANY(s.indices))
+    FROM spent s WHERE f.transaction_id=s.parent AND f.remaining && s.indices""", (ids,))
+
+
 def prune_source(conn, before_ms, limit=10000):
     """Retain canonical protocol bodies while pruning raw chain working tables.
 
@@ -245,21 +289,12 @@ def prune_source(conn, before_ms, limit=10000):
                                 WHERE s.transaction_id = t.transaction_id), false)
               AND (NOT protocol_indexer.is_candidate(t.payload)
                    OR EXISTS (SELECT 1 FROM protocol_indexer.canonical c WHERE c.transaction_id = t.transaction_id))
-              -- Native Chats source proof reads the input0 funding body from
-              -- this table. Pruning it while delivery is outstanding turns a
-              -- pending message into a permanently unprovable job.
-              AND t.transaction_id <> ALL (ARRAY(
-                SELECT decode(substr(i->>'previous_outpoint_hash', 3), 'hex')
-                FROM protocol_indexer.consumer_jobs j
-                JOIN protocol_indexer.canonical c ON c.transaction_id = j.transaction_id
-                CROSS JOIN LATERAL jsonb_array_elements(
-                    CASE WHEN jsonb_typeof(c.source_transaction->'inputs') = 'array'
-                         THEN c.source_transaction->'inputs' ELSE '[]'::jsonb END) i
-                WHERE j.consumer = 'native-chats-v1' AND i->>'index' = '0'
-                  AND i->>'previous_outpoint_hash' ~ '^.x[0-9a-f]{64}$'))
+              AND NOT EXISTS (SELECT 1 FROM protocol_indexer.chat_funding_pins p
+                              WHERE p.transaction_id=t.transaction_id)
             ORDER BY t.block_time LIMIT %s FOR UPDATE OF t SKIP LOCKED
         """, (before_ms, limit)).fetchall()]
         if ids:
+            _retain_funding(conn, ids)
             # Only this connection's retention DELETE is quiet. Real VCP
             # removals on independent collector connections still wake activity.
             previous = conn.execute("SELECT current_setting('protocol_indexer.activity_pruning',true) AS value").fetchone()["value"]
@@ -270,4 +305,12 @@ def prune_source(conn, before_ms, limit=10000):
                                   WHERE c.transaction_id = a.transaction_id)""", (ids,))
             conn.execute("DELETE FROM public.transactions WHERE transaction_id = ANY(%s)", (ids,))
             conn.execute("SELECT set_config('protocol_indexer.activity_pruning',%s,true)", (previous or "",))
+        # The spender's own raw row may expire. Its canonical input0 pins
+        # the saved parent through retries, including the dead-letter queue.
+        # Run on empty batches too so the last acknowledgement releases it.
+        conn.execute("""DELETE FROM protocol_indexer.chat_funding f
+            WHERE cardinality(f.remaining)=0
+              AND NOT EXISTS (SELECT 1 FROM public.transactions t WHERE t.transaction_id=f.transaction_id)
+              AND NOT EXISTS (SELECT 1 FROM protocol_indexer.chat_funding_pins p
+                              WHERE p.transaction_id=f.transaction_id)""")
         return len(ids)
