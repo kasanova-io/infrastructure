@@ -10,7 +10,8 @@ def claim_ready(conn, consumer):
     return conn.execute("""SELECT j.* FROM protocol_indexer.consumer_jobs j
         JOIN protocol_indexer.canonical c USING(transaction_id)
         CROSS JOIN protocol_indexer.config cfg
-        WHERE j.consumer=%s AND j.available_at<=clock_timestamp()
+        WHERE j.consumer=%s AND (j.available_at<=clock_timestamp()
+              OR j.funding_revision<>c.revision)
         ORDER BY ((c.accepting_block IS NULL AND c.ever_accepted)
                   OR COALESCE((c.source_transaction->>'block_time')::bigint >= cfg.activated_at_ms,false)) DESC,
                  j.available_at,j.transaction_id

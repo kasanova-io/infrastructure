@@ -27,6 +27,7 @@ fn fixture(network: &str) -> Result<(Source, JournalBatch, Value)> {
         .batch_execute(include_str!("shared_source_proof_schema.sql"))?;
     source.client.batch_execute("ALTER TABLE transactions_acceptances ADD COLUMN is_archive_seed boolean NOT NULL DEFAULT false;
         CREATE SCHEMA protocol_indexer;
+        CREATE TABLE protocol_indexer.chat_funding(transaction_id bytea PRIMARY KEY,body public.transactions,remaining smallint[]);
         CREATE TABLE protocol_indexer.config(network text,journal_id uuid,source_revision text);
         CREATE TABLE protocol_indexer.canonical(transaction_id bytea PRIMARY KEY,revision bigint,ever_accepted boolean,source_transaction jsonb,accepting_block bytea);
         CREATE TABLE protocol_indexer.pending(transaction_id bytea PRIMARY KEY,acceptance_changed boolean);
@@ -310,6 +311,16 @@ fn raw_parent_sql_size_guards_and_actual_sdk_output_identity() -> Result<()> {
     let body = parent_row(&mut sql, &id)?;
     assert_eq!(retained_parent(&body, &id)?.outputs[0].value, 99783880);
     sql.commit()?;
+    source.client.batch_execute(
+        "INSERT INTO protocol_indexer.chat_funding SELECT transaction_id,t,ARRAY[0]::smallint[] FROM transactions t;
+         DELETE FROM transactions;",
+    )?;
+    let mut sql = source.client.build_transaction().read_only(true).start()?;
+    let retained = parent_row(&mut sql, &id)?;
+    assert_eq!(body, retained);
+    assert_eq!(retained_parent(&retained, &id)?.outputs[0].value, 99783880);
+    sql.commit()?;
+    source.client.batch_execute("INSERT INTO transactions SELECT (body).* FROM protocol_indexer.chat_funding")?;
     // Make JSON conversion fail before it can materialize any row. This
     // proves oversized raw bytes are rejected by the precheck, not merely by
     // the final post-serialization text guard.
