@@ -217,10 +217,29 @@ acceptance before emitting a notification.
 
 Use the owned `prune` command for raw working-set retention. It retains protocol
 acceptance rows after deleting raw bodies, so later VCP revocation still reaches
-the journal. Uncaptured protocol bodies are never pruned. Plain transfers,
-including `payload=NULL`, expire without being stored in the protocol journal.
-Journal/history/event retention and archival import are separate migration work;
-do not infer that re-scanning a pruned node recovers old messages/posts.
+the journal. Uncaptured protocol bodies are never pruned. Plain transfers
+expire from the raw table without entering the protocol journal.
+
+Before raw deletion the same transaction stores accepted funding bodies and
+their outstanding output indexes in `protocol_indexer.chat_funding`. An
+accepted spend retires its output at pruning time. A pending native Chats job
+holds its input-zero parent through acknowledgement, even after the spender
+expires. Native proof prefers raw data, then checks the saved body under the
+same size and transaction identity rules. Coinbase parents have no inputs and
+remain unsupported by this proof format. This inventory cannot reconstruct
+previously lost bodies or reverse spends reorganized after their raw history
+expires. Missing evidence still requires an authentic parent from the source
+or archive. A skipped job is never recreated by this migration.
+
+For each network, pause retention, run the existing bound `init` command
+below, and verify `SELECT` on `protocol_indexer.chat_funding` as the native
+reader. Update native Chats and the connector with the matching revision
+before resuming the updated pruner. Verify the source cursor and queue ages.
+On rollback stop the new pruner first and keep the added schema and data.
+The saved body uses Simply 23's `public.transactions` row type. Include it
+in migration checks before changing that table. Budget space for unspent
+outputs and pending deliveries on each network. Check actual bytes with
+`SELECT pg_total_relation_size('protocol_indexer.chat_funding')`.
 
 Simply schema 23 does not preserve the script public key **version** separately.
 It preserves the raw script and decoded address. A consumer needing an explicit
@@ -640,9 +659,19 @@ writers and volumes until full six-family live/backfill acceptance and cutover.
 A deployment whose connector is defined outside `compose.chats.yaml` (the shared
 production cutover bundle) adds the same delivery healthcheck with
 `compose.chats-connector-health.yaml` as an extra `-f` after its own compose file,
-recreating only `chats-connector` (`up -d --no-deps chats-connector`). It reports
-unhealthy when the shared source cursor stops advancing or the oldest Chats job
-is older than 120 s.
+recreating only `chats-connector` (`up -d --no-deps chats-connector`). The check
+fails if source progress, capture, active live delivery or a due live replay
+is more than 120 seconds late.
+
+After five consecutive missing-funding errors on the same revision, the
+connector keeps the job in `consumer_jobs` with `quarantined_at` set and
+retries every 15 minutes plus 0–59 seconds. New revisions bypass this delay.
+No delivery receipt is created by quarantine. Other failures remain in the
+normal queue. Health reports `queued` for active live work, `quarantined`
+and `quarantine_age` for all parked jobs, and `delivery_degraded` while any
+remain. Check `replay_overdue` for live retries. To investigate, inspect
+the affected revision and input-zero parent. Restore authentic evidence
+through the existing source or archive and let the connector retry.
 
 ## Public Chats provider handoff
 

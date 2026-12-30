@@ -172,6 +172,35 @@ def native_transaction(row, evidence, accepting_header):
             "accepting_daa_score": daa}
 
 
+# Only a missing parent is isolated. Authority, transport and notification
+# errors stay visible to the existing live backlog health check.
+MISSING_FUNDING = "DeliveryPending:native_source_proof_pending_funding_source_missing"
+FUNDING_ATTEMPTS = 5
+REPLAY_DELAY = timedelta(minutes=15)
+
+
+def defer_delivery(conn, job, revision, error):
+    reason = pending_reason(error)
+    failures = 0
+    if reason == MISSING_FUNDING:
+        previous = job["funding_failures"] if job["funding_revision"] == revision else 0
+        failures = min(previous + 1, FUNDING_ATTEMPTS)
+    parked = failures == FUNDING_ATTEMPTS
+    # Spread archive retries without changing the order of fresh deliveries.
+    delay = (REPLAY_DELAY + timedelta(seconds=job["transaction_id"][0] % 60)
+             if parked else timedelta(seconds=5))
+    conn.execute("""UPDATE protocol_indexer.consumer_jobs
+        SET available_at=clock_timestamp()+%s, last_error=%s,
+            funding_failures=%s, funding_revision=%s,
+            quarantined_at=CASE WHEN %s THEN
+                CASE WHEN funding_revision=%s THEN coalesce(quarantined_at,clock_timestamp())
+                     ELSE clock_timestamp() END END
+        WHERE consumer=%s AND transaction_id=%s""",
+        (delay, reason, failures, revision if failures else None, parked, revision,
+         CONSUMER, job["transaction_id"]))
+    return "quarantined" if parked else "deferred"
+
+
 class ChatsConsumer:
     def __init__(self, network, resolve, transport):
         self.network, self.resolve, self.transport = network, resolve, transport
@@ -201,10 +230,7 @@ class ChatsConsumer:
                              "transactions": [{"revision": revision, "tx_id": row['transaction_id'].hex()}]}
                 self.transport.send(batch)
             except (EvidencePending, DeliveryPending) as exc:
-                conn.execute("""UPDATE protocol_indexer.consumer_jobs SET available_at=clock_timestamp()+%s,
-                    last_error=%s WHERE consumer=%s AND transaction_id=%s""",
-                    (timedelta(seconds=5), pending_reason(exc), CONSUMER, job["transaction_id"]))
-                return "deferred"
+                return defer_delivery(conn, job, revision, exc)
             # Native notification admission owns its own source SQL fence.
             # Do not take our canonical acknowledgement lock across HTTP: a
             # timed-out handler may continue and must recheck current authority.
@@ -223,11 +249,7 @@ class ChatsConsumer:
                                     (NOTIFICATIONS, eligible["event_id"])).fetchone() is None:
                         raise DeliveryPending("native_notification_receipt_pending")
                 except DeliveryPending as exc:
-                    conn.execute("""UPDATE protocol_indexer.consumer_jobs
-                        SET available_at=clock_timestamp()+%s,last_error=%s
-                        WHERE consumer=%s AND transaction_id=%s""",
-                        (timedelta(seconds=5), type(exc).__name__, CONSUMER, job["transaction_id"]))
-                    return "deferred"
+                    return defer_delivery(conn, job, revision, exc)
             # Fence only after HTTP, keeping live capture unblocked during I/O.
             # The native notifier itself commits the durable delivery receipt;
             # a transport acknowledgement alone never invents one here.
@@ -237,6 +259,8 @@ class ChatsConsumer:
                 conn.execute("DELETE FROM protocol_indexer.consumer_jobs WHERE consumer=%s AND transaction_id=%s",
                              (CONSUMER, job["transaction_id"]))
             else:
-                conn.execute("UPDATE protocol_indexer.consumer_jobs SET available_at=clock_timestamp(),last_error=NULL WHERE consumer=%s AND transaction_id=%s",
+                conn.execute("""UPDATE protocol_indexer.consumer_jobs SET available_at=clock_timestamp(),last_error=NULL,
+                    funding_failures=0,funding_revision=NULL,quarantined_at=NULL
+                    WHERE consumer=%s AND transaction_id=%s""",
                              (CONSUMER, job["transaction_id"]))
             return "delivered"
