@@ -15,3 +15,6 @@
 
 # Hourly: cap the default builder's cache.
 45 * * * * /usr/bin/flock -n /tmp/hertz-build-cache-prune.lock /usr/bin/docker buildx prune --builder default --all --force --reserved-space 5GB --max-used-space 10GB >> /tmp/docker-prune.log 2>&1
+
+# KCC20 archive and primary cursor. Existing Telegram channel, fail on unreadable status.
+*/2 * * * * /usr/bin/flock -n /home/ren/scripts/kcc20-20270101/alert.lock /home/ren/scripts/kcc20-20270101/kcc20-alert.sh
