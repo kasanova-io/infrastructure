@@ -1,0 +1,27 @@
+services:
+  archive:
+    image: ${DISCOVERY_IMAGE:?use verified Discovery image digest}
+    restart: unless-stopped
+    user: "${ARCHIVE_UID}:${ARCHIVE_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 0.75
+    entrypoint: ["/app/.venv/bin/python", "-B", "-u", "/app/worker.py"]
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:?}
+      START_HASH: ${START_HASH:?}
+      ARCHIVE_PATH: /archive/pages.sqlite
+      KEEP_DAYS: ${KEEP_DAYS:-14}
+      MAX_BYTES: ${MAX_BYTES:-25769803776}
+      RESERVE_BYTES: ${RESERVE_BYTES:-53687091200}
+    volumes:
+      - ./kcc20_archive.py:/app/worker.py:ro
+      - ${ARCHIVE_DIR:?}:/archive
+    networks: [kasanova_internal]
+    logging:
+      options: {max-size: "5m", max-file: "2"}
+networks:
+  kasanova_internal:
+    external: true
